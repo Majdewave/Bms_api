@@ -21,15 +21,38 @@ namespace Clienta.Api.IntegrationTests;
 public sealed class WorkSummaryServiceTests
 {
     [TestMethod]
+    public void ElapsedDurationUsesFullUtcIntervalAndRoundsOnlyForDisplay()
+    {
+        Assert.AreEqual(
+            36m,
+            WorkSessionDuration.GetElapsedMinutes(
+                new DateTime(2026, 11, 21, 10, 0, 0, DateTimeKind.Utc),
+                new DateTime(2026, 11, 21, 10, 36, 0, DateTimeKind.Utc)));
+        Assert.AreEqual(
+            510m,
+            WorkSessionDuration.GetElapsedMinutes(
+                new DateTime(2026, 11, 21, 8, 0, 0, DateTimeKind.Utc),
+                new DateTime(2026, 11, 21, 16, 30, 0, DateTimeKind.Utc)));
+        var localStart = new DateTimeOffset(2026, 11, 21, 23, 22, 20, TimeSpan.FromHours(2)).UtcDateTime;
+        var localEnd = new DateTimeOffset(2026, 11, 22, 0, 36, 9, TimeSpan.FromHours(2)).UtcDateTime;
+        Assert.AreEqual(4429m / 60m, WorkSessionDuration.GetElapsedMinutes(localStart, localEnd));
+        Assert.AreEqual(74L, WorkSessionDuration.GetRoundedElapsedMinutes(localStart, localEnd));
+        Assert.AreEqual(
+            1590m,
+            WorkSessionDuration.GetElapsedMinutes(
+                new DateTime(2026, 11, 20, 8, 0, 0, DateTimeKind.Utc),
+                new DateTime(2026, 11, 21, 10, 30, 0, DateTimeKind.Utc)));
+    }
+
+    [TestMethod]
     public async Task ClockInIsRestrictedToActiveStaffAndCannotCreateTwoOpenSessions()
     {
         await using var fixture = await WorkSummaryFixture.CreateAsync();
         await using var context = fixture.CreateContext();
+        fixture.TenantContext.SetUserId(fixture.Admin.Id);
         var service = new StaffWorkSessionService(context, fixture.TenantContext);
-
-        fixture.TenantContext.SetUserId(fixture.Staff.Id);
-        var first = await service.ClockInAsync(CancellationToken.None);
-        var duplicate = await service.ClockInAsync(CancellationToken.None);
+        var first = await service.StartForUserAsync(fixture.Staff.Id, "Staff", CancellationToken.None);
+        var duplicate = await service.StartForUserAsync(fixture.Staff.Id, "Staff", CancellationToken.None);
 
         Assert.IsTrue(first.IsEligible);
         Assert.IsNotNull(first.NewSession);
@@ -37,13 +60,12 @@ public sealed class WorkSummaryServiceTests
         Assert.AreEqual(first.NewSession.Id, duplicate.ExistingSession.Id);
         Assert.AreEqual(1, await context.StaffWorkSessions.CountAsync());
 
-        fixture.TenantContext.SetUserId(fixture.Staff.Id);
         Assert.IsInstanceOfType(
-            await fixture.CreateWorkSummaryController(context, authorized: true, "Staff").ClockIn(CancellationToken.None),
+            await fixture.CreateWorkSummaryController(context, authorized: true, "Admin")
+                .StartStaffWork(fixture.Staff.Id, CancellationToken.None),
             typeof(ConflictObjectResult));
 
-        fixture.TenantContext.SetUserId(fixture.Interpreter.Id);
-        var interpreterClockIn = await service.ClockInAsync(CancellationToken.None);
+        var interpreterClockIn = await service.StartForUserAsync(fixture.Interpreter.Id, "Staff", CancellationToken.None);
         Assert.IsFalse(interpreterClockIn.IsEligible);
         Assert.IsNull(interpreterClockIn.NewSession);
     }
@@ -64,15 +86,17 @@ public sealed class WorkSummaryServiceTests
         await context.SaveChangesAsync();
         var service = new StaffWorkSessionService(context, fixture.TenantContext);
 
-        fixture.TenantContext.SetUserId(fixture.Staff.Id);
-        var started = await service.ClockInAsync(CancellationToken.None);
-        var finished = await service.ClockOutAsync(CancellationToken.None);
+        fixture.TenantContext.SetUserId(fixture.Admin.Id);
+        var started = await service.StartForUserAsync(fixture.Staff.Id, "Staff", CancellationToken.None);
+        var finished = await service.EndForUserAsync(fixture.Staff.Id, CancellationToken.None);
 
         Assert.IsNotNull(started.NewSession);
         Assert.IsNotNull(finished);
         Assert.IsTrue(finished.ClockOutAt.HasValue);
-        Assert.AreEqual(fixture.Staff.Id, finished.ClockOutByUserId);
-        Assert.IsNull(await service.GetOpenSessionAsync(CancellationToken.None));
+        Assert.AreEqual(fixture.Admin.Id, finished.CreatedByUserId);
+        Assert.AreEqual(fixture.Admin.Id, finished.ClockOutByUserId);
+        Assert.IsNull(await context.StaffWorkSessions.SingleOrDefaultAsync(
+            item => item.UserId == fixture.Staff.Id && item.ClockOutAt == null));
         Assert.IsTrue(await context.StaffWorkSessions.AnyAsync(
             item => item.UserId == fixture.Admin.Id && item.ClockOutAt == null));
     }
@@ -82,18 +106,199 @@ public sealed class WorkSummaryServiceTests
     {
         await using var fixture = await WorkSummaryFixture.CreateAsync();
         await using var context = fixture.CreateContext();
+        fixture.TenantContext.SetUserId(fixture.Admin.Id);
         var service = new StaffWorkSessionService(context, fixture.TenantContext);
 
-        fixture.TenantContext.SetUserId(fixture.Staff.Id);
-
-        Assert.IsNull(await service.ClockOutAsync(CancellationToken.None));
+        Assert.IsNull(await service.EndForUserAsync(fixture.Staff.Id, CancellationToken.None));
         Assert.IsInstanceOfType(
-            await fixture.CreateWorkSummaryController(context, authorized: true, "Staff").ClockOut(CancellationToken.None),
+            await fixture.CreateWorkSummaryController(context, authorized: true, "Admin")
+                .EndStaffWork(fixture.Staff.Id, CancellationToken.None),
             typeof(ConflictObjectResult));
     }
 
     [TestMethod]
-    public async Task HoursSummaryClipsSessionToUtcRange()
+    public async Task ManagersControlSeparateStaffAndTechnicianSessionsWithoutMixingRoles()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var technician = new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Email = "tech-attendance@test.local",
+            PasswordHash = "hash",
+            Role = "Technician",
+            IsActive = true,
+        };
+        context.Users.Add(technician);
+        context.BusinessUsers.Add(new BusinessUser
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = technician.Id,
+        });
+        var now = DateTime.UtcNow;
+        var (businessDayStart, businessDayEnd) = BusinessTimeZoneResolver.GetBusinessDayUtcRange(now);
+        context.StaffWorkSessions.Add(new StaffWorkSession
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = fixture.Staff.Id,
+            CreatedByUserId = fixture.Admin.Id,
+            ClockOutByUserId = fixture.Admin.Id,
+            ClockInAt = businessDayStart.AddHours(1),
+            ClockOutAt = businessDayStart.AddHours(3),
+        });
+        await context.SaveChangesAsync();
+        fixture.TenantContext.SetUserId(fixture.Admin.Id);
+        var controller = fixture.CreateWorkSummaryController(context, authorized: true, "Admin");
+
+        var started = await controller.StartStaffWork(fixture.Staff.Id, CancellationToken.None);
+        Assert.IsInstanceOfType<OkObjectResult>(started);
+        var openStaffSession = await context.StaffWorkSessions
+            .SingleAsync(session => session.UserId == fixture.Staff.Id && session.ClockOutAt == null);
+        Assert.AreEqual(fixture.Admin.Id, openStaffSession.CreatedByUserId);
+        Assert.IsInstanceOfType<ConflictObjectResult>(
+            await controller.StartStaffWork(fixture.Staff.Id, CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.StartStaffWork(fixture.Interpreter.Id, CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.StartStaffWork(technician.Id, CancellationToken.None));
+
+        var from = new DateTimeOffset(businessDayStart);
+        var to = new DateTimeOffset(businessDayEnd);
+        var staffRoster = (OkObjectResult)await controller.GetStaffAttendance(from, to, CancellationToken.None);
+        var staffMembers = (IReadOnlyList<WorkAttendanceMemberResponse>)staffRoster.Value!;
+        Assert.AreEqual(1, staffMembers.Count);
+        Assert.AreEqual("Staff", staffMembers[0].Role);
+        Assert.AreEqual(120L, staffMembers[0].TodayCompletedMinutes);
+        Assert.IsTrue(staffMembers[0].IsWorking);
+
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.EndStaffWork(fixture.Staff.Id, CancellationToken.None));
+        await context.Entry(openStaffSession).ReloadAsync();
+        Assert.AreEqual(fixture.Admin.Id, openStaffSession.ClockOutByUserId);
+        Assert.IsInstanceOfType<ConflictObjectResult>(
+            await controller.EndStaffWork(fixture.Staff.Id, CancellationToken.None));
+
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.StartTechnicianWork(technician.Id, CancellationToken.None));
+        var techRosterResult = (OkObjectResult)await controller.GetTechnicianAttendance(from, to, CancellationToken.None);
+        var techRoster = (IReadOnlyList<WorkAttendanceMemberResponse>)techRosterResult.Value!;
+        Assert.AreEqual(1, techRoster.Count);
+        Assert.AreEqual("Technician", techRoster[0].Role);
+        Assert.IsTrue(techRoster[0].IsWorking);
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.EndTechnicianWork(technician.Id, CancellationToken.None));
+
+        var otherTenant = new Tenant
+        {
+            Id = Guid.NewGuid(),
+            Name = "Another tenant",
+            Subdomain = $"another-{Guid.NewGuid():N}",
+        };
+        var otherStaff = new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = otherTenant.Id,
+            Email = "other-attendance@test.local",
+            PasswordHash = "hash",
+            Role = "Staff",
+            IsActive = true,
+        };
+        context.Tenants.Add(otherTenant);
+        context.Users.Add(otherStaff);
+        await context.SaveChangesAsync();
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.StartStaffWork(otherStaff.Id, CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task StaffAttendanceAndTechnicianPayrollUseSeparateFeatureEntitlements()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var technician = new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Email = "separate-entitlement-tech@test.local",
+            PasswordHash = "hash",
+            Role = "Technician",
+            IsActive = true,
+        };
+        context.Users.Add(technician);
+        context.BusinessUsers.Add(new BusinessUser
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = technician.Id,
+        });
+        var features = await context.TenantFeatures.SingleAsync();
+        features.AttendanceEnabled = true;
+        features.MedicalImagingEnabled = false;
+        await context.SaveChangesAsync();
+
+        fixture.TenantContext.SetUserId(fixture.Admin.Id);
+        var controller = fixture.CreateWorkSummaryController(context, authorized: true, "Admin");
+        var from = DateTimeOffset.UtcNow.AddDays(-1);
+        var to = DateTimeOffset.UtcNow.AddDays(1);
+
+        var staffOverview = (WorkSummaryOverviewResponse)((OkObjectResult)await controller.GetOverview(
+            from,
+            to,
+            CancellationToken.None)).Value!;
+        Assert.AreEqual(1, staffOverview.MemberCount);
+        Assert.AreEqual("Staff", staffOverview.Members.Single().Role);
+        Assert.AreEqual(0, staffOverview.TotalInterpretations);
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.GetStaffHours(fixture.Staff.Id, from, to, CancellationToken.None));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.GetStaffAttendance(from, to, CancellationToken.None));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.StartStaffWork(fixture.Staff.Id, CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetInterpreterRates(CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetTechnicianRates(CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetTechnicianAttendance(from, to, CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.StartTechnicianWork(technician.Id, CancellationToken.None));
+
+        features.AttendanceEnabled = false;
+        features.MedicalImagingEnabled = true;
+        await context.SaveChangesAsync();
+
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetStaffHours(fixture.Staff.Id, from, to, CancellationToken.None));
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetStaffAttendance(from, to, CancellationToken.None));
+        var imagingOverview = (WorkSummaryOverviewResponse)((OkObjectResult)await controller.GetOverview(
+            from,
+            to,
+            CancellationToken.None)).Value!;
+        Assert.AreEqual(2, imagingOverview.MemberCount);
+        Assert.IsTrue(imagingOverview.Members.All(member => member.Role != "Staff"));
+        Assert.IsTrue(imagingOverview.Members.Any(member => member.Role == "Interpreter"));
+        Assert.IsTrue(imagingOverview.Members.Any(member => member.Role == "Technician"));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.GetInterpreterRates(CancellationToken.None));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.GetTechnicianRates(CancellationToken.None));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.GetTechnicianAttendance(from, to, CancellationToken.None));
+        Assert.IsInstanceOfType<OkObjectResult>(
+            await controller.StartTechnicianWork(technician.Id, CancellationToken.None));
+
+        features.MedicalImagingEnabled = false;
+        await context.SaveChangesAsync();
+        Assert.IsInstanceOfType<ForbidResult>(
+            await controller.GetOverview(from, to, CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task HoursSummaryUsesFullSessionDurationWhenRangeStartsAfterMidnight()
     {
         await using var fixture = await WorkSummaryFixture.CreateAsync();
         await using var context = fixture.CreateContext();
@@ -128,8 +333,304 @@ public sealed class WorkSummaryServiceTests
         Assert.IsNotNull(summary);
         Assert.AreEqual(1, summary.CompletedSessions);
         Assert.AreEqual(1, summary.WorkingDays);
-        Assert.AreEqual(120L, summary.TotalWorkedMinutes);
+        Assert.AreEqual(180L, summary.TotalWorkedMinutes);
+        Assert.AreEqual(new DateOnly(2026, 1, 2), summary.Sessions.Single().SessionDate);
+    }
+
+    [TestMethod]
+    public async Task AttendanceRosterUsesActiveTenantBusinessUserMembershipAndRoleLabels()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var otherTenant = new Tenant
+        {
+            Id = Guid.NewGuid(),
+            Name = "Other roster tenant",
+            Subdomain = $"roster-{Guid.NewGuid():N}",
+        };
+        var doctor = CreateManagedUser(fixture, "doctor@test.local", "Staff", "Doctor", true);
+        var secretary = CreateManagedUser(fixture, "secretary@test.local", "Admin", "Secretary", true);
+        var inactive = CreateManagedUser(fixture, "inactive@test.local", "Staff", "Nurse", false);
+        var managedAdmin = CreateManagedUser(fixture, "managed-admin@test.local", "Admin", "Owner", true);
+        var unlinkedStaff = new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Email = "unlinked@test.local",
+            PasswordHash = "hash",
+            Role = "Staff",
+            IsActive = true,
+        };
+        var technician = CreateManagedUser(fixture, "roster-tech@test.local", "Technician", null, true);
+        var crossTenantStaff = new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = otherTenant.Id,
+            Email = "cross-tenant@test.local",
+            PasswordHash = "hash",
+            Role = "Staff",
+            IsActive = true,
+        };
+
+        context.Tenants.Add(otherTenant);
+        var tenant = await context.Tenants.SingleAsync(item => item.Id == fixture.Tenant.Id);
+        tenant.OwnerUserId = fixture.Admin.Id;
+        context.Users.AddRange(doctor, secretary, inactive, managedAdmin, unlinkedStaff, technician, crossTenantStaff);
+        context.BusinessUsers.AddRange(
+            Membership(fixture.Tenant.Id, doctor.Id),
+            Membership(fixture.Tenant.Id, secretary.Id),
+            Membership(fixture.Tenant.Id, inactive.Id),
+            Membership(fixture.Tenant.Id, managedAdmin.Id),
+            Membership(fixture.Tenant.Id, technician.Id),
+            Membership(otherTenant.Id, crossTenantStaff.Id));
+        await context.SaveChangesAsync();
+        Assert.AreEqual(
+            fixture.Admin.Id,
+            await context.Tenants
+                .Where(item => item.Id == fixture.Tenant.Id)
+                .Select(item => item.OwnerUserId)
+                .SingleAsync());
+        Assert.IsTrue(await context.Users.AnyAsync(user =>
+            user.Id == fixture.Admin.Id && user.TenantId == fixture.Tenant.Id && user.IsActive));
+
+        var from = DateTimeOffset.UtcNow.AddDays(-1);
+        var to = DateTimeOffset.UtcNow.AddDays(1);
+        var controller = fixture.CreateWorkSummaryController(context, authorized: true, "Admin");
+        var staff = (IReadOnlyList<WorkAttendanceMemberResponse>)((OkObjectResult)await controller
+            .GetStaffAttendance(from, to, CancellationToken.None)).Value!;
+        var technicianRoster = (IReadOnlyList<WorkAttendanceMemberResponse>)((OkObjectResult)await controller
+            .GetTechnicianAttendance(from, to, CancellationToken.None)).Value!;
+
+        Assert.IsTrue(staff.Any(member => member.UserId == secretary.Id), "Active BusinessUser Secretary was omitted.");
+        Assert.IsTrue(staff.Any(member => member.UserId == fixture.Admin.Id), "Listed tenant owner fallback was omitted.");
+        CollectionAssert.AreEquivalent(
+            new[] { fixture.Staff.Id, doctor.Id, secretary.Id, managedAdmin.Id, fixture.Admin.Id },
+            staff.Select(member => member.UserId).ToArray());
+        Assert.AreEqual("Doctor", staff.Single(member => member.UserId == doctor.Id).RoleLabel);
+        Assert.AreEqual("Secretary", staff.Single(member => member.UserId == secretary.Id).RoleLabel);
+        Assert.AreEqual("Staff", staff.Single(member => member.UserId == secretary.Id).Role);
+        Assert.AreEqual("Owner", staff.Single(member => member.UserId == managedAdmin.Id).RoleLabel);
+        Assert.AreEqual("Staff", staff.Single(member => member.UserId == managedAdmin.Id).Role);
+        Assert.IsTrue(staff.Any(member => member.UserId == fixture.Admin.Id));
+        Assert.IsFalse(staff.Any(member => member.UserId == inactive.Id));
+        Assert.IsFalse(staff.Any(member => member.UserId == unlinkedStaff.Id));
+        Assert.IsFalse(staff.Any(member => member.UserId == crossTenantStaff.Id));
+        Assert.IsFalse(staff.Any(member => member.UserId == fixture.Interpreter.Id));
+        Assert.AreEqual(technician.Id, technicianRoster.Single().UserId);
+
+        var overview = (WorkSummaryOverviewResponse)((OkObjectResult)await controller
+            .GetOverview(from, to, CancellationToken.None)).Value!;
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == doctor.Id && member.RoleLabel == "Doctor"));
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == secretary.Id && member.RoleLabel == "Secretary"));
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == managedAdmin.Id && member.Role == "Staff"));
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == fixture.Admin.Id && member.Role == "Staff"));
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == fixture.Interpreter.Id && member.Role == "Interpreter"));
+        Assert.IsTrue(overview.Members.Any(member => member.UserId == technician.Id && member.Role == "Technician"));
+        Assert.IsFalse(overview.Members.Any(member => member.UserId == unlinkedStaff.Id));
+        Assert.IsFalse(overview.Members.Any(member => member.UserId == inactive.Id));
+        Assert.IsFalse(overview.Members.Any(member => member.UserId == crossTenantStaff.Id));
+
+        Assert.IsInstanceOfType(
+            await controller.GetStaffHours(fixture.Admin.Id, from, to, CancellationToken.None),
+            typeof(OkObjectResult));
+        Assert.IsInstanceOfType(
+            await controller.GetStaffHours(managedAdmin.Id, from, to, CancellationToken.None),
+            typeof(OkObjectResult));
+        Assert.IsInstanceOfType(
+            await controller.SetStaffPayrollSettings(
+                managedAdmin.Id,
+                new SetStaffPayrollConfigurationRequest { HourlyRate = 42m },
+                CancellationToken.None),
+            typeof(OkObjectResult));
+    }
+
+    [TestMethod]
+    public async Task CrossMidnightSessionKeepsElapsedDurationAndPayrollSeparateFromBusinessWorkDays()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var startUtc = new DateTimeOffset(2026, 11, 21, 23, 22, 20, TimeSpan.FromHours(2)).UtcDateTime;
+        var endUtc = new DateTimeOffset(2026, 11, 22, 0, 36, 9, TimeSpan.FromHours(2)).UtcDateTime;
+        context.StaffPayrollConfigurations.Add(new StaffPayrollConfiguration
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            StaffUserId = fixture.Staff.Id,
+            HourlyRate = 60m,
+            Currency = fixture.Tenant.Currency,
+            EffectiveAt = startUtc.AddHours(-1),
+            CreatedByUserId = fixture.Admin.Id,
+        });
+        context.StaffWorkSessions.Add(new StaffWorkSession
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = fixture.Staff.Id,
+            CreatedByUserId = fixture.Admin.Id,
+            ClockOutByUserId = fixture.Admin.Id,
+            ClockInAt = startUtc,
+            ClockOutAt = endUtc,
+        });
+        await context.SaveChangesAsync();
+
+        var dayStart = new DateTimeOffset(2026, 11, 22, 0, 0, 0, TimeSpan.FromHours(2));
+        var dayEnd = new DateTimeOffset(2026, 11, 23, 0, 0, 0, TimeSpan.FromHours(2));
+        var service = new StaffWorkSessionService(context, fixture.TenantContext);
+        var daySummary = await service.GetHoursSummaryAsync(
+            fixture.Staff.Id,
+            dayStart,
+            dayEnd,
+            CancellationToken.None);
+        var fullSummary = await service.GetHoursSummaryAsync(
+            fixture.Staff.Id,
+            new DateTimeOffset(2026, 11, 21, 0, 0, 0, TimeSpan.FromHours(2)),
+            dayEnd,
+            CancellationToken.None);
+
+        Assert.IsNotNull(daySummary);
+        Assert.AreEqual(74L, daySummary.Sessions.Single().WorkedMinutesInRange);
+        Assert.AreEqual(74L, daySummary.TotalWorkedMinutes);
+        Assert.AreEqual(1, daySummary.WorkingDays);
+        Assert.AreEqual(new DateOnly(2026, 11, 21), daySummary.Sessions.Single().SessionDate);
+        Assert.AreEqual(startUtc, daySummary.Sessions.Single().ClockInAt.UtcDateTime);
+        Assert.AreEqual(endUtc, daySummary.Sessions.Single().ClockOutAt.UtcDateTime);
+        Assert.AreEqual(
+            new DateTimeOffset(2026, 11, 21, 23, 22, 20, TimeSpan.FromHours(2)),
+            TimeZoneInfo.ConvertTime(daySummary.Sessions.Single().ClockInAt, BusinessTimeZoneResolver.Resolve()));
+        Assert.AreEqual(
+            new DateTimeOffset(2026, 11, 22, 0, 36, 9, TimeSpan.FromHours(2)),
+            TimeZoneInfo.ConvertTime(daySummary.Sessions.Single().ClockOutAt, BusinessTimeZoneResolver.Resolve()));
+        Assert.AreEqual(73.82m, daySummary.PayableByCurrency!.Single().Amount);
+        Assert.IsNotNull(fullSummary);
+        Assert.AreEqual(74L, fullSummary.TotalWorkedMinutes);
+        Assert.AreEqual(2, fullSummary.WorkingDays);
+
+        var technicianWork = new TechnicianWorkSummaryService(context, fixture.TenantContext);
+        var overview = await new WorkSummaryOverviewService(context, fixture.TenantContext, technicianWork)
+            .GetOverviewAsync(dayStart, dayEnd, CancellationToken.None);
+        var staffMember = overview.Members.Single(member => member.UserId == fixture.Staff.Id);
+        Assert.AreEqual(74L, staffMember.TotalWorkedMinutes);
+        Assert.AreEqual(1, staffMember.WorkingDays);
+        Assert.AreEqual(74L, overview.TotalWorkedMinutes);
+    }
+
+    [TestMethod]
+    public async Task WorkDaysUseBusinessLocalDatesWhenACompletedSessionCrossesMidnight()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        context.StaffWorkSessions.Add(new StaffWorkSession
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = fixture.Staff.Id,
+            CreatedByUserId = fixture.Admin.Id,
+            ClockOutByUserId = fixture.Admin.Id,
+            ClockInAt = new DateTime(2026, 1, 1, 21, 30, 0, DateTimeKind.Utc),
+            ClockOutAt = new DateTime(2026, 1, 1, 22, 30, 0, DateTimeKind.Utc),
+        });
+        await context.SaveChangesAsync();
+
+        var summary = await new StaffWorkSessionService(context, fixture.TenantContext)
+            .GetHoursSummaryAsync(
+                fixture.Staff.Id,
+                new DateTimeOffset(2026, 1, 1, 21, 0, 0, TimeSpan.Zero),
+                new DateTimeOffset(2026, 1, 1, 23, 0, 0, TimeSpan.Zero),
+                CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(2, summary.WorkingDays);
         Assert.AreEqual(new DateOnly(2026, 1, 1), summary.Sessions.Single().SessionDate);
+    }
+
+    [TestMethod]
+    public async Task StaffHourlyPayUsesEffectiveRatesAndClosedSessionsOnly()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var start = DateTime.UtcNow.Date.AddDays(-3).AddHours(8);
+        context.StaffPayrollConfigurations.AddRange(
+            new StaffPayrollConfiguration
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                StaffUserId = fixture.Staff.Id,
+                HourlyRate = 30m,
+                Currency = fixture.Tenant.Currency,
+                EffectiveAt = start.AddHours(-1),
+                CreatedByUserId = fixture.Admin.Id,
+            },
+            new StaffPayrollConfiguration
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                StaffUserId = fixture.Staff.Id,
+                HourlyRate = 60m,
+                Currency = fixture.Tenant.Currency,
+                EffectiveAt = start.AddHours(1),
+                CreatedByUserId = fixture.Admin.Id,
+            });
+        context.StaffWorkSessions.AddRange(
+            new StaffWorkSession
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                UserId = fixture.Staff.Id,
+                CreatedByUserId = fixture.Admin.Id,
+                ClockOutByUserId = fixture.Admin.Id,
+                ClockInAt = start,
+                ClockOutAt = start.AddHours(3),
+            },
+            new StaffWorkSession
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                UserId = fixture.Staff.Id,
+                CreatedByUserId = fixture.Admin.Id,
+                ClockInAt = start.AddHours(4),
+            });
+        await context.SaveChangesAsync();
+
+        var summary = await new StaffWorkSessionService(context, fixture.TenantContext)
+            .GetHoursSummaryAsync(
+                fixture.Staff.Id,
+                new DateTimeOffset(start.AddHours(-1)),
+                new DateTimeOffset(start.AddHours(5)),
+                CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(1, summary.CompletedSessions);
+        Assert.AreEqual(180L, summary.TotalWorkedMinutes);
+        Assert.AreEqual(150m, summary.PayableByCurrency!.Single().Amount);
+        Assert.AreEqual(60m, summary.HourlyRate);
+        Assert.AreEqual(fixture.Tenant.Currency, summary.HourlyRateCurrency);
+    }
+
+    [TestMethod]
+    public async Task ManagerCanSetOptionalStaffPayrollRateInTenantCurrency()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var controller = fixture.CreateWorkSummaryController(context, authorized: true, "Admin");
+
+        var setResult = await controller.SetStaffPayrollSettings(
+            fixture.Staff.Id,
+            new SetStaffPayrollConfigurationRequest { HourlyRate = 42.5m },
+            CancellationToken.None);
+        var setResponse = (StaffPayrollConfigurationResponse)((OkObjectResult)setResult).Value!;
+        Assert.AreEqual(42.5m, setResponse.HourlyRate);
+        Assert.AreEqual(fixture.Tenant.Currency, setResponse.Currency);
+        Assert.IsNotNull(setResponse.EffectiveAt);
+
+        var getResult = await controller.GetStaffPayrollSettings(fixture.Staff.Id, CancellationToken.None);
+        var getResponse = (StaffPayrollConfigurationResponse)((OkObjectResult)getResult).Value!;
+        Assert.AreEqual(42.5m, getResponse.HourlyRate);
+
+        var interpreterResult = await controller.SetStaffPayrollSettings(
+            fixture.Interpreter.Id,
+            new SetStaffPayrollConfigurationRequest { HourlyRate = 50m },
+            CancellationToken.None);
+        Assert.IsInstanceOfType(interpreterResult, typeof(NotFoundResult));
     }
 
     [TestMethod]
@@ -603,7 +1104,10 @@ public sealed class WorkSummaryServiceTests
         });
         await context.SaveChangesAsync();
 
-        var overview = await new WorkSummaryOverviewService(context, fixture.TenantContext)
+        var overview = await new WorkSummaryOverviewService(
+                context,
+                fixture.TenantContext,
+                new TechnicianWorkSummaryService(context, fixture.TenantContext))
             .GetOverviewAsync(
                 new DateTimeOffset(from),
                 new DateTimeOffset(to),
@@ -694,6 +1198,29 @@ public sealed class WorkSummaryServiceTests
         RateAmount = rateAmount,
         Currency = "ILS",
     };
+
+    private static User CreateManagedUser(
+        WorkSummaryFixture fixture,
+        string email,
+        string role,
+        string? roleLabel,
+        bool isActive) => new()
+    {
+        Id = Guid.NewGuid(),
+        TenantId = fixture.Tenant.Id,
+        Email = email,
+        PasswordHash = "hash",
+        Role = role,
+        RoleLabel = roleLabel,
+        IsActive = isActive,
+    };
+
+    private static BusinessUser Membership(Guid tenantId, Guid userId) => new()
+    {
+        Id = Guid.NewGuid(),
+        TenantId = tenantId,
+        UserId = userId,
+    };
 }
 
 internal sealed class WorkSummaryFixture : IAsyncDisposable
@@ -719,7 +1246,14 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
         var fixture = new WorkSummaryFixture(connection)
         {
             TenantContext = new TestWorkTenantContext(),
-            Tenant = new Tenant { Id = Guid.NewGuid(), Name = "Work Summary Tenant", Subdomain = $"work-{Guid.NewGuid():N}" },
+            Tenant = new Tenant
+            {
+                Id = Guid.NewGuid(),
+                Name = "Work Summary Tenant",
+                Subdomain = $"work-{Guid.NewGuid():N}",
+                Plan = Clienta.Api.Models.PlanType.Enterprise,
+                SubscriptionStatus = Clienta.Api.Models.SubscriptionStatus.Active,
+            },
             Staff = new User
             {
                 Id = Guid.NewGuid(),
@@ -789,6 +1323,25 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
         await context.Database.EnsureCreatedAsync();
         context.Tenants.Add(fixture.Tenant);
         context.Users.AddRange(fixture.Staff, fixture.Admin, fixture.Interpreter);
+        context.BusinessUsers.AddRange(
+            new BusinessUser
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                UserId = fixture.Staff.Id,
+            },
+            new BusinessUser
+            {
+                Id = Guid.NewGuid(),
+                TenantId = fixture.Tenant.Id,
+                UserId = fixture.Interpreter.Id,
+            });
+        context.TenantFeatures.Add(new TenantFeatures
+        {
+            TenantId = fixture.Tenant.Id,
+            MedicalImagingEnabled = true,
+            AttendanceEnabled = true,
+        });
         context.Clients.Add(fixture.Client);
         await context.SaveChangesAsync();
         context.ImagingStudies.Add(fixture.Study);
@@ -832,14 +1385,21 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
         bool authorized,
         string role)
     {
+        var technicianWork = new TechnicianWorkSummaryService(context, TenantContext);
+        var featureService = new FeatureService(
+            context,
+            TenantContext,
+            new MedicalImagingEntitlementService(context),
+            new AttendanceEntitlementService(context));
         var controller = new WorkSummaryController(
             context,
             TenantContext,
             new TestAuthorizationService(authorized),
             new StaffWorkSessionService(context, TenantContext),
             new InterpreterWorkSummaryService(context, TenantContext),
-            new TechnicianWorkSummaryService(context, TenantContext),
-            new WorkSummaryOverviewService(context, TenantContext));
+            technicianWork,
+            new WorkSummaryOverviewService(context, TenantContext, technicianWork),
+            featureService);
         controller.ControllerContext = new ControllerContext
         {
             HttpContext = new DefaultHttpContext

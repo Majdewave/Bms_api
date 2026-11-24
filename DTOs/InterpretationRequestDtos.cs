@@ -23,8 +23,12 @@ public record InterpretationRequestDto(
     DateTime? CompletedAt,
     DateTime CreatedAt,
     DateTime? UpdatedAt,
-    bool HasFinalPdf
+    bool HasFinalPdf,
+    DateTime? SentToClientAt,
+    Guid? SentToClientByUserId
 );
+
+public sealed record UpdateInterpretationDeliveryStatusRequest(bool IsSent);
 
 public record InterpretationRequestListItemDto(
     Guid Id,
@@ -39,5 +43,7 @@ public record InterpretationRequestListItemDto(
     string Status,
     DateTime RequestedAt,
     DateTime? StartedAt,
-    DateTime? CompletedAt
+    DateTime? CompletedAt,
+    DateTime? SentToClientAt,
+    Guid? SentToClientByUserId
 );

@@ -17,15 +17,18 @@ public class FeatureService : IFeatureService
     private readonly AppDbContext _db;
     private readonly ITenantContext _tenantContext;
     private readonly IMedicalImagingEntitlementService _medicalImagingEntitlementService;
+    private readonly IAttendanceEntitlementService _attendanceEntitlementService;
 
     public FeatureService(
         AppDbContext db,
         ITenantContext tenantContext,
-        IMedicalImagingEntitlementService medicalImagingEntitlementService)
+        IMedicalImagingEntitlementService medicalImagingEntitlementService,
+        IAttendanceEntitlementService attendanceEntitlementService)
     {
         _db = db;
         _tenantContext = tenantContext;
         _medicalImagingEntitlementService = medicalImagingEntitlementService;
+        _attendanceEntitlementService = attendanceEntitlementService;
     }
 
     public async Task<TenantFeatures> GetAsync()
@@ -47,7 +50,8 @@ public class FeatureService : IFeatureService
                 QueueDisplayEnabled = false,
                 WhatsAppEnabled = false,
                 NotDocumentedEnabled = true,
-                MedicalImagingEnabled = false
+                MedicalImagingEnabled = false,
+                AttendanceEnabled = false
             };
         }
 
@@ -71,7 +75,8 @@ public class FeatureService : IFeatureService
             QueueDisplayEnabled = false,
             WhatsAppEnabled = false,
             NotDocumentedEnabled = true,
-            MedicalImagingEnabled = false
+            MedicalImagingEnabled = false,
+            AttendanceEnabled = false
         };
 
         _db.TenantFeatures.Add(features);
@@ -94,6 +99,8 @@ public class FeatureService : IFeatureService
 
         var medicalImagingEntitled = await _medicalImagingEntitlementService
             .IsEntitledAsync(_tenantContext.TenantId);
+        var attendanceEntitled = await _attendanceEntitlementService
+            .IsEntitledAsync(_tenantContext.TenantId);
 
         // Return a detached view model so presenting entitlements never mutates or persists legacy feature flags.
         return new TenantFeatures
@@ -112,6 +119,7 @@ public class FeatureService : IFeatureService
             WhatsAppEnabled = features.WhatsAppEnabled,
             NotDocumentedEnabled = features.NotDocumentedEnabled,
             MedicalImagingEnabled = medicalImagingEntitled && features.MedicalImagingEnabled,
+            AttendanceEnabled = attendanceEntitled && features.AttendanceEnabled,
             PmEnabled = features.PmEnabled,
         };
     }
@@ -120,9 +128,10 @@ public class FeatureService : IFeatureService
     {
         var normalizedFeature = feature.Trim().ToLowerInvariant();
         var isMedicalImagingFeature = normalizedFeature is "medicalimaging" or "medicalimagingenabled" or "medical_imaging";
+        var isAttendanceFeature = normalizedFeature is "attendance" or "attendanceenabled" or "attendance_enabled";
 
         if (_tenantContext.TenantId == Guid.Empty)
-            return !isMedicalImagingFeature;
+            return !isMedicalImagingFeature && !isAttendanceFeature;
 
         if (isMedicalImagingFeature)
         {
@@ -130,6 +139,14 @@ public class FeatureService : IFeatureService
                 return false;
 
             return (await GetAsync()).MedicalImagingEnabled;
+        }
+
+        if (isAttendanceFeature)
+        {
+            if (!await _attendanceEntitlementService.IsEntitledAsync(_tenantContext.TenantId))
+                return false;
+
+            return (await GetAsync()).AttendanceEnabled;
         }
 
         if (normalizedFeature is "quotes" or "quotesenabled" or "quotes_enabled" or "invoices" or "invoicesenabled" or "invoices_enabled")
@@ -174,6 +191,10 @@ public class FeatureService : IFeatureService
             "medicalimaging" => features.MedicalImagingEnabled,
             "medicalimagingenabled" => features.MedicalImagingEnabled,
             "medical_imaging" => features.MedicalImagingEnabled,
+
+            "attendance" => features.AttendanceEnabled,
+            "attendanceenabled" => features.AttendanceEnabled,
+            "attendance_enabled" => features.AttendanceEnabled,
 
             _ => true
         };

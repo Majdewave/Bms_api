@@ -5,6 +5,8 @@ namespace Clienta.Api.Services;
 
 public class SendGridEmailService : IEmailService
 {
+    private const string DefaultFromEmail = "clienta-support@digitalpenpro.co.il";
+    private const string DefaultFromName = "Clienta Support";
     private readonly IConfiguration _config;
 
     public SendGridEmailService(IConfiguration config)
@@ -17,7 +19,7 @@ public class SendGridEmailService : IEmailService
         var apiKey = _config["SendGrid:ApiKey"];
         var client = new SendGridClient(apiKey);
 
-        var from = new EmailAddress("Clienta-Support@digitalpenpro.com", "Clienta");
+        var from = CreateSender();
         var to = new EmailAddress(toEmail);
 
         var subject = "איפוס סיסמה";
@@ -48,7 +50,7 @@ public class SendGridEmailService : IEmailService
         var apiKey = _config["SendGrid:ApiKey"];
         var client = new SendGridClient(apiKey);
 
-        var from = new EmailAddress("Clienta-Support@digitalpenpro.com", "Clienta");
+        var from = CreateSender();
         var toEmail = new EmailAddress(to);
 
         var msg = MailHelper.CreateSingleEmail(from, toEmail, subject, "", html);
@@ -65,33 +67,21 @@ public class SendGridEmailService : IEmailService
     }
 
 
-    public async Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId)
+    public async Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en")
     {
         var apiKey = _config["SendGrid:ApiKey"];
         var client = new SendGridClient(apiKey);
 
-        var from = new EmailAddress("Clienta-Support@digitalpenpro.com", "Clienta");
+        var from = CreateSender();
         var to = new EmailAddress(email);
 
-        var subject = $"Your Trial Expires in {daysLeft} Days";
-        var upgradeUrl = $"https://clienta.digitalpenpro.com/upgrade?tenantId={tenantId}";
+        var content = ClientaCustomerEmailTemplates.BuildTrialReminder(
+            language,
+            companyName,
+            daysLeft,
+            GetBillingUrl());
 
-        var htmlContent = $@"
-            <h2>Hello {companyName}!</h2>
-            <p>Your trial period will end in <strong>{daysLeft} days</strong>.</p>
-            <p>Don't lose access to your account! Upgrade now to continue using all features.</p>
-            <p><a href='{upgradeUrl}' style='background-color: #4CAF50; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;'>Upgrade Now</a></p>
-            <p>What you'll get with Pro:</p>
-            <ul>
-                <li>✅ Unlimited users</li>
-                <li>✅ Unlimited messages</li>
-                <li>✅ Custom branding</li>
-                <li>✅ 24/7 Priority support</li>
-            </ul>
-            <p>Questions? Reply to this email.</p>
-        ";
-
-        var msg = MailHelper.CreateSingleEmail(from, to, subject, "", htmlContent);
+        var msg = MailHelper.CreateSingleEmail(from, to, content.Subject, "", content.HtmlBody);
         var response = await client.SendEmailAsync(msg);
         Console.WriteLine("SENDGRID STATUS: " + response.StatusCode);
         if (!response.IsSuccessStatusCode)
@@ -101,33 +91,20 @@ public class SendGridEmailService : IEmailService
         }
     }
 
-    public async Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId)
+    public async Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en")
     {
         var apiKey = _config["SendGrid:ApiKey"];
         var client = new SendGridClient(apiKey);
 
-        var from = new EmailAddress("Clienta-Support@digitalpenpro.com", "Clienta");
+        var from = CreateSender();
         var to = new EmailAddress(email);
 
-        var subject = "Your Trial Has Expired";
-        var upgradeUrl = $"https://clienta.digitalpenpro.com/upgrade?tenantId={tenantId}"; ;
+        var content = ClientaCustomerEmailTemplates.BuildTrialExpired(
+            language,
+            companyName,
+            GetBillingUrl());
 
-        var htmlContent = $@"
-            <h2>Hello {companyName}!</h2>
-            <p>Your trial period has ended and your account has been suspended.</p>
-            <p>To restore access to your account, please upgrade to our Pro plan.</p>
-            <p><a href='{upgradeUrl}' style='background-color: #f44336; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;'>Upgrade Now to Restore Access</a></p>
-            <p>Pro Plan includes:</p>
-            <ul>
-                <li>✅ Unlimited users</li>
-                <li>✅ Unlimited messages</li>
-                <li>✅ Custom branding</li>
-                <li>✅ 24/7 Priority support</li>
-            </ul>
-            <p>We'd love to have you back!</p>
-        ";
-
-        var msg = MailHelper.CreateSingleEmail(from, to, subject, "", htmlContent);
+        var msg = MailHelper.CreateSingleEmail(from, to, content.Subject, "", content.HtmlBody);
         var response = await client.SendEmailAsync(msg);
         Console.WriteLine("SENDGRID STATUS: " + response.StatusCode);
         if (!response.IsSuccessStatusCode)
@@ -144,7 +121,7 @@ public class SendGridEmailService : IEmailService
         var apiKey = _config["SendGrid:ApiKey"];
         var client = new SendGridClient(apiKey);
 
-        var from = new EmailAddress("Clienta-Support@digitalpenpro.com", "Clienta");
+        var from = CreateSender();
         var to = new EmailAddress(toEmail);
 
         var subject = "הזמנה למערכת";
@@ -169,5 +146,20 @@ public class SendGridEmailService : IEmailService
             var body = await response.Body.ReadAsStringAsync();
             throw new Exception($"SendGrid error: {body}");
         }
+    }
+
+    private EmailAddress CreateSender()
+    {
+        var configuredEmail = _config["SendGrid:FromEmail"];
+        var configuredName = _config["SendGrid:FromName"];
+        var email = string.IsNullOrWhiteSpace(configuredEmail) ? DefaultFromEmail : configuredEmail.Trim();
+        var name = string.IsNullOrWhiteSpace(configuredName) ? DefaultFromName : configuredName.Trim();
+        return new EmailAddress(email, name);
+    }
+
+    private string GetBillingUrl()
+    {
+        var baseUrl = (_config["App:BaseUrl"] ?? "https://clienta.digitalpenpro.com").TrimEnd('/');
+        return $"{baseUrl}/billing";
     }
 }

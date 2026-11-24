@@ -374,15 +374,17 @@ public class StripeService : IStripeService
                 return; // Already processed, skip
             }
 
+            PendingCustomerEmail? customerNotification = null;
+
             // Process the event
             switch (stripeEvent.Type)
             {
                 case "checkout.session.completed":
-                    await HandleCheckoutSessionCompleted(stripeEvent);
+                    customerNotification = await HandleCheckoutSessionCompleted(stripeEvent);
                     break;
 
                 case "customer.subscription.updated":
-                    await HandleSubscriptionUpdated(stripeEvent);
+                    customerNotification = await HandleSubscriptionUpdated(stripeEvent);
                     break;
 
                 case "subscription_schedule.updated":
@@ -391,7 +393,7 @@ public class StripeService : IStripeService
                     break;
 
                 case "customer.subscription.deleted":
-                    await HandleSubscriptionDeleted(stripeEvent);
+                    customerNotification = await HandleSubscriptionDeleted(stripeEvent);
                     break;
 
                 case "invoice.payment_succeeded":
@@ -399,7 +401,7 @@ public class StripeService : IStripeService
                     break;
 
                 case "invoice.payment_failed":
-                    await HandleInvoicePaymentFailed(stripeEvent);
+                    customerNotification = await HandleInvoicePaymentFailed(stripeEvent);
                     break;
 
                 default:
@@ -415,6 +417,21 @@ public class StripeService : IStripeService
             });
 
             await _db.SaveChangesAsync();
+
+            if (customerNotification != null)
+            {
+                try
+                {
+                    await _emailService.SendEmailAsync(
+                        customerNotification.Email,
+                        customerNotification.Subject,
+                        customerNotification.HtmlBody);
+                }
+                catch (Exception emailException)
+                {
+                    Console.WriteLine($"Stripe customer notification email failed: {emailException.Message}");
+                }
+            }
         }
         catch (StripeException e)
         {
@@ -422,7 +439,7 @@ public class StripeService : IStripeService
         }
     }
 
-    private async Task HandleCheckoutSessionCompleted(Event stripeEvent)
+    private async Task<PendingCustomerEmail?> HandleCheckoutSessionCompleted(Event stripeEvent)
     {
         var sessionId = stripeEvent.Data.Object switch
         {
@@ -433,7 +450,7 @@ public class StripeService : IStripeService
         if (sessionId == null)
         {
             Console.WriteLine("❌ Stripe checkout session ID is null");
-            return;
+            return null;
         }
 
         Console.WriteLine($"Checkout Session ID: {sessionId}");
@@ -445,7 +462,7 @@ public class StripeService : IStripeService
         if (session == null)
         {
             Console.WriteLine("❌ Stripe checkout session not found when re-fetching");
-            return;
+            return null;
         }
 
         Console.WriteLine($"PaymentStatus: {session.PaymentStatus}");
@@ -453,25 +470,25 @@ public class StripeService : IStripeService
         if (!string.Equals(session.PaymentStatus, "paid", StringComparison.OrdinalIgnoreCase))
         {
             Console.WriteLine($"❌ Stripe checkout payment is not paid. SessionId={session.Id}, PaymentStatus={session.PaymentStatus}");
-            return;
+            return null;
         }
 
         if (session.Metadata == null)
         {
             Console.WriteLine("❌ Stripe checkout metadata is null");
-            return;
+            return null;
         }
 
         if (!session.Metadata.TryGetValue("tenant_id", out var tenantIdString))
         {
             Console.WriteLine("❌ Stripe checkout metadata tenant_id missing");
-            return;
+            return null;
         }
 
         if (!Guid.TryParse(tenantIdString, out var tenantId))
         {
             Console.WriteLine("❌ Stripe checkout metadata tenant_id invalid");
-            return;
+            return null;
         }
 
         var tenant = await _db.Tenants.FindAsync(tenantId);
@@ -479,7 +496,7 @@ public class StripeService : IStripeService
         if (tenant == null)
         {
             Console.WriteLine($"❌ Tenant not found for tenant_id: {tenantId}");
-            return;
+            return null;
         }
 
         PlanType planType;
@@ -489,7 +506,7 @@ public class StripeService : IStripeService
             if (!StripePlanResolver.TryResolveClinicCheckout(session.Metadata, tenant.ProductType, out planType, out billingCycle))
             {
                 Console.WriteLine("❌ Stripe Clinic checkout metadata does not match the tenant or an allowed Clinic plan");
-                return;
+                return null;
             }
         }
         else
@@ -499,31 +516,31 @@ public class StripeService : IStripeService
             if (tenant.ProductType == TenantProductType.Clinic)
             {
                 Console.WriteLine("❌ Stripe checkout metadata product_type missing for Clinic tenant");
-                return;
+                return null;
             }
 
             if (!session.Metadata.TryGetValue("plan_type", out var planTypeStr) || string.IsNullOrWhiteSpace(planTypeStr))
             {
                 Console.WriteLine("❌ Stripe checkout metadata plan_type missing");
-                return;
+                return null;
             }
 
             if (!Enum.TryParse<PlanType>(planTypeStr, true, out planType))
             {
                 Console.WriteLine($"❌ Stripe checkout metadata plan_type invalid: {planTypeStr}");
-                return;
+                return null;
             }
 
             if (!session.Metadata.TryGetValue("billing_cycle", out var billingCycleStr) || string.IsNullOrWhiteSpace(billingCycleStr))
             {
                 Console.WriteLine("❌ Stripe checkout metadata billing_cycle missing");
-                return;
+                return null;
             }
 
             if (!Enum.TryParse<BillingCycle>(billingCycleStr, true, out billingCycle))
             {
                 Console.WriteLine($"❌ Stripe checkout metadata billing_cycle invalid: {billingCycleStr}");
-                return;
+                return null;
             }
         }
 
@@ -550,42 +567,18 @@ public class StripeService : IStripeService
 
         await _db.SaveChangesAsync();
 
-        try
+        PendingCustomerEmail? customerNotification = null;
+        var customerEmail = session.CustomerDetails?.Email;
+        if (!string.IsNullOrWhiteSpace(customerEmail))
         {
-            var email = session.CustomerDetails?.Email;
-            if (!string.IsNullOrWhiteSpace(email))
-            {
-                var html = @"<div style='font-family:Arial, sans-serif; direction:rtl; background:#f9fafb; padding:40px'>
-                    <div style='max-width:500px; margin:auto; background:white; border-radius:10px; padding:30px; text-align:center; box-shadow:0 4px 12px rgba(0,0,0,0.05)'>
-                        <p style='font-size:16px; color:#374151; margin-bottom:20px;'>
-                            החשבון שלך שודרג בהצלחה לתוכנית פרימיום.
-                        </p>
-                        <div style='margin:25px 0;'>
-                            <a href='https://clienta.digitalpenpro.com/login'
-                               style='background:#2563eb; color:white; padding:12px 24px; border-radius:6px; text-decoration:none; font-size:14px;'>
-                                מעבר למערכת
-                            </a>
-                        </div>
-                        <hr style='margin:30px 0; border:none; border-top:1px solid #e5e7eb;' />
-                        <p style='font-size:13px; color:#6b7280; margin:0;'>
-                            תודה שבחרת ב-Clienta
-                        </p>
-                        <p style='font-size:13px; color:#6b7280; margin-top:5px;'>
-                            Clienta Team
-                        </p>
-                    </div>
-                </div>";
-
-                await _emailService.SendEmailAsync(
-                    email,
-                    "🎉 החשבון שלך שודרג ל-Pro",
-                    html
-                );
-            }
-        }
-        catch (Exception emailEx)
-        {
-            Console.WriteLine("⚠️ Customer payment email failed: " + emailEx);
+            var content = ClientaCustomerEmailTemplates.BuildSubscriptionActivated(
+                tenant.PreferredLanguage,
+                planType,
+                GetBillingUrl());
+            customerNotification = new PendingCustomerEmail(
+                customerEmail,
+                content.Subject,
+                content.HtmlBody);
         }
 
         try
@@ -608,26 +601,30 @@ public class StripeService : IStripeService
             Console.WriteLine("⚠️ Admin payment email failed: " + adminEmailEx);
         }
 
-        Console.WriteLine("✅ Tenant upgraded successfully to Pro");
+        Console.WriteLine($"✅ Tenant subscription activated: {planType}");
+        return customerNotification;
     }
 
-    private async Task HandleSubscriptionUpdated(Event stripeEvent)
+    private async Task<PendingCustomerEmail?> HandleSubscriptionUpdated(Event stripeEvent)
     {
         var subscription = stripeEvent.Data.Object as Subscription;
-        if (subscription == null) return;
+        if (subscription == null) return null;
 
         var tenant = await _db.Tenants
             .FirstOrDefaultAsync(t => t.StripeSubscriptionId == subscription.Id);
 
-        if (tenant == null) return;
+        if (tenant == null) return null;
 
         // Event payloads can be delayed or delivered out of order. Confirm the current Stripe
         // subscription price before applying a scheduled plan; the stored date alone is not proof.
         if (tenant.ScheduledPlan.HasValue)
         {
             var currentSubscription = await _subscriptionGateway.GetSubscriptionAsync(subscription.Id);
-            await ActivateScheduledPlanIfPriceIsActiveAsync(tenant, currentSubscription);
+            ActivateScheduledPlanIfPriceIsActive(tenant, currentSubscription);
         }
+
+        var planBeforeStatusUpdate = tenant.Plan;
+        var wasCanceled = tenant.SubscriptionStatus == SubscriptionStatus.Canceled;
 
         // Map Stripe subscription status to our enum
         tenant.SubscriptionStatus = subscription.Status switch
@@ -642,8 +639,20 @@ public class StripeService : IStripeService
 
         // Suspend if not active/trialing
         tenant.IsSuspended = !(subscription.Status == "active" || subscription.Status == "trialing");
-        
-        await _db.SaveChangesAsync();
+
+        if (subscription.Status != "canceled" || wasCanceled)
+            return null;
+
+        var adminEmail = await GetTenantAdminEmailAsync(tenant.Id);
+        if (string.IsNullOrWhiteSpace(adminEmail))
+            return null;
+
+        var content = ClientaCustomerEmailTemplates.BuildSubscriptionEnded(
+            tenant.PreferredLanguage,
+            planBeforeStatusUpdate,
+            subscription.EndedAt,
+            GetBillingUrl());
+        return new PendingCustomerEmail(adminEmail, content.Subject, content.HtmlBody);
     }
 
     private async Task HandleSubscriptionScheduleUpdated(Event stripeEvent)
@@ -659,11 +668,11 @@ public class StripeService : IStripeService
             return;
 
         var currentSubscription = await _subscriptionGateway.GetSubscriptionAsync(subscriptionId);
-        await ActivateScheduledPlanIfPriceIsActiveAsync(tenant, currentSubscription);
+        ActivateScheduledPlanIfPriceIsActive(tenant, currentSubscription);
         await _db.SaveChangesAsync();
     }
 
-    private async Task ActivateScheduledPlanIfPriceIsActiveAsync(Tenant tenant, Subscription subscription)
+    private void ActivateScheduledPlanIfPriceIsActive(Tenant tenant, Subscription subscription)
     {
         if (!tenant.ScheduledPlan.HasValue)
             return;
@@ -694,19 +703,21 @@ public class StripeService : IStripeService
         tenant.MessageLimit = planDefinition.MessageLimit;
         tenant.ScheduledPlan = null;
         tenant.ScheduledPlanChangeAt = null;
-
-        await _db.SaveChangesAsync();
     }
 
-    private async Task HandleSubscriptionDeleted(Event stripeEvent)
+    private async Task<PendingCustomerEmail?> HandleSubscriptionDeleted(Event stripeEvent)
     {
         var subscription = stripeEvent.Data.Object as Subscription;
-        if (subscription == null) return;
+        if (subscription == null) return null;
 
         var tenant = await _db.Tenants
             .FirstOrDefaultAsync(t => t.StripeSubscriptionId == subscription.Id);
 
-        if (tenant == null) return;
+        if (tenant == null) return null;
+
+        var wasAlreadyCanceled = tenant.SubscriptionStatus == SubscriptionStatus.Canceled;
+        var planAtCancellation = tenant.Plan;
+        var adminEmail = await GetTenantAdminEmailAsync(tenant.Id);
 
         tenant.Plan = PlanType.Trial; // Downgrade to trial
         tenant.SubscriptionStatus = SubscriptionStatus.Canceled;
@@ -714,7 +725,16 @@ public class StripeService : IStripeService
         tenant.UserLimit = 10;
         tenant.MessageLimit = 100;
         
-        await _db.SaveChangesAsync();
+        if (wasAlreadyCanceled || string.IsNullOrWhiteSpace(adminEmail))
+            return null;
+
+        var content = ClientaCustomerEmailTemplates.BuildSubscriptionEnded(
+            tenant.PreferredLanguage,
+            planAtCancellation,
+            subscription.EndedAt,
+            GetBillingUrl());
+
+        return new PendingCustomerEmail(adminEmail, content.Subject, content.HtmlBody);
     }
 
     private async Task HandleInvoicePaymentSucceeded(Event stripeEvent)
@@ -735,15 +755,15 @@ public class StripeService : IStripeService
         await _db.SaveChangesAsync();
     }
 
-    private async Task HandleInvoicePaymentFailed(Event stripeEvent)
+    private async Task<PendingCustomerEmail?> HandleInvoicePaymentFailed(Event stripeEvent)
     {
         var invoice = stripeEvent.Data.Object as Stripe.Invoice;
-        if (invoice == null) return;
+        if (invoice == null) return null;
 
         var tenant = await _db.Tenants
             .FirstOrDefaultAsync(t => t.StripeCustomerId == invoice.CustomerId);
 
-        if (tenant == null) return;
+        if (tenant == null) return null;
 
         // 🧠 Grace Period: Don't suspend immediately!
         // Give 3 days grace period for payment retry
@@ -751,12 +771,31 @@ public class StripeService : IStripeService
         {
             tenant.SubscriptionStatus = SubscriptionStatus.GracePeriod;
             tenant.PaymentGracePeriodEndsAt = DateTime.UtcNow.AddDays(3);
-            await _db.SaveChangesAsync();
+            var adminEmail = await GetTenantAdminEmailAsync(tenant.Id);
+            if (string.IsNullOrWhiteSpace(adminEmail))
+                return null;
 
-            // TODO: Send email notification about payment failure
-            // "Your payment failed. Please update your payment method within 3 days."
+            var content = ClientaCustomerEmailTemplates.BuildPaymentFailed(
+                tenant.PreferredLanguage,
+                tenant.PaymentGracePeriodEndsAt.Value,
+                GetBillingUrl());
+            return new PendingCustomerEmail(adminEmail, content.Subject, content.HtmlBody);
         }
-        
-        await Task.CompletedTask;
+
+        return null;
     }
+
+    private Task<string?> GetTenantAdminEmailAsync(Guid tenantId) =>
+        _db.Users
+            .Where(user => user.TenantId == tenantId && user.Role == "Admin")
+            .Select(user => user.Email)
+            .FirstOrDefaultAsync();
+
+    private string GetBillingUrl()
+    {
+        var baseUrl = (_configuration["App:BaseUrl"] ?? "https://clienta.digitalpenpro.com").TrimEnd('/');
+        return $"{baseUrl}/billing";
+    }
+
+    private sealed record PendingCustomerEmail(string Email, string Subject, string HtmlBody);
 }

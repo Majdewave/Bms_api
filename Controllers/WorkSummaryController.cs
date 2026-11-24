@@ -22,6 +22,7 @@ public sealed class WorkSummaryController : ControllerBase
     private readonly IInterpreterWorkSummaryService _interpreterWork;
     private readonly ITechnicianWorkSummaryService _technicianWork;
     private readonly IWorkSummaryOverviewService _overview;
+    private readonly IFeatureService _featureService;
 
     public WorkSummaryController(
         AppDbContext context,
@@ -30,7 +31,8 @@ public sealed class WorkSummaryController : ControllerBase
         IStaffWorkSessionService staffSessions,
         IInterpreterWorkSummaryService interpreterWork,
         ITechnicianWorkSummaryService technicianWork,
-        IWorkSummaryOverviewService overview)
+        IWorkSummaryOverviewService overview,
+        IFeatureService featureService)
     {
         _context = context;
         _tenant = tenant;
@@ -39,6 +41,7 @@ public sealed class WorkSummaryController : ControllerBase
         _interpreterWork = interpreterWork;
         _technicianWork = technicianWork;
         _overview = overview;
+        _featureService = featureService;
     }
 
     /// <summary>Returns the tenant's staff and interpreter totals for a selected UTC range.</summary>
@@ -56,55 +59,133 @@ public sealed class WorkSummaryController : ControllerBase
         if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
             return BadRequest(new { error = "valid_utc_range_required" });
 
-        return Ok(await _overview.GetOverviewAsync(fromUtc.Value, toUtc.Value, cancellationToken));
-    }
-
-    [HttpGet("attendance/current")]
-    public async Task<IActionResult> GetAttendanceStatus(CancellationToken cancellationToken)
-    {
-        if (!await IsCurrentUserStaffAsync(cancellationToken))
+        var includeStaffAttendance = await _featureService.IsEnabledAsync("attendance");
+        var includeMedicalImaging = await _featureService.IsEnabledAsync("medicalImaging");
+        if (!includeStaffAttendance && !includeMedicalImaging)
             return Forbid();
 
-        var session = await _staffSessions.GetOpenSessionAsync(cancellationToken);
-        long? elapsedMinutes = session == null
-            ? null
-            : Math.Max(0, (long)Math.Floor((DateTime.UtcNow - session.ClockInAt).TotalMinutes));
-
-        return Ok(new CurrentStaffAttendanceStatusResponse(
-            session != null,
-            session?.Id,
-            session == null ? null : StaffWorkSessionService.ToUtcOffset(session.ClockInAt),
-            elapsedMinutes));
+        return Ok(await _overview.GetOverviewAsync(
+            fromUtc.Value,
+            toUtc.Value,
+            cancellationToken,
+            includeStaffAttendance,
+            includeMedicalImaging));
     }
 
-    [HttpPost("attendance/clock-in")]
-    public async Task<IActionResult> ClockIn(CancellationToken cancellationToken)
+    [HttpGet("attendance/staff")]
+    public async Task<IActionResult> GetStaffAttendance(
+        [FromQuery] DateTimeOffset? fromUtc,
+        [FromQuery] DateTimeOffset? toUtc,
+        CancellationToken cancellationToken)
     {
-        var outcome = await _staffSessions.ClockInAsync(cancellationToken);
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("attendance"))
+            return Forbid();
+        if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
+            return BadRequest(new { error = "valid_utc_range_required" });
+
+        return Ok(await _staffSessions.GetRosterAsync(
+            "Staff",
+            fromUtc.Value,
+            toUtc.Value,
+            cancellationToken));
+    }
+
+    [HttpGet("attendance/technicians")]
+    public async Task<IActionResult> GetTechnicianAttendance(
+        [FromQuery] DateTimeOffset? fromUtc,
+        [FromQuery] DateTimeOffset? toUtc,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
+        if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
+            return BadRequest(new { error = "valid_utc_range_required" });
+
+        return Ok(await _staffSessions.GetRosterAsync(
+            "Technician",
+            fromUtc.Value,
+            toUtc.Value,
+            cancellationToken));
+    }
+
+    [HttpPost("attendance/staff/{staffUserId:guid}/start")]
+    public async Task<IActionResult> StartStaffWork(Guid staffUserId, CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("attendance"))
+            return Forbid();
+
+        var outcome = await _staffSessions.StartForUserAsync(
+            staffUserId,
+            "Staff",
+            cancellationToken);
         if (!outcome.IsEligible)
             return Forbid();
         if (outcome.ExistingSession != null)
-            return Conflict(new { error = "staff_already_clocked_in", sessionId = outcome.ExistingSession.Id });
+            return Conflict(new { error = "staff_already_working", sessionId = outcome.ExistingSession.Id });
 
-        return CreatedAtAction(
-            nameof(GetAttendanceStatus),
-            new { },
-            ToSessionResponse(outcome.NewSession!));
+        return Ok(ToSessionResponse(outcome.NewSession!));
     }
 
-    [HttpPost("attendance/clock-out")]
-    public async Task<IActionResult> ClockOut(CancellationToken cancellationToken)
+    [HttpPost("attendance/staff/{staffUserId:guid}/end")]
+    public async Task<IActionResult> EndStaffWork(Guid staffUserId, CancellationToken cancellationToken)
     {
-        if (!await IsCurrentUserStaffAsync(cancellationToken))
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("attendance"))
             return Forbid();
 
-        var session = await _staffSessions.ClockOutAsync(cancellationToken);
+        if (await _staffSessions.GetAttendanceRoleAsync(staffUserId, true, cancellationToken) != "Staff")
+            return Forbid();
+
+        var session = await _staffSessions.EndForUserAsync(staffUserId, cancellationToken);
         return session == null
-            ? Conflict(new { error = "staff_not_clocked_in" })
+            ? Conflict(new { error = "staff_not_working" })
+            : Ok(ToSessionResponse(session));
+    }
+
+    [HttpPost("technicians/{technicianUserId:guid}/attendance/start")]
+    public async Task<IActionResult> StartTechnicianWork(
+        Guid technicianUserId,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
+
+        var outcome = await _staffSessions.StartForUserAsync(
+            technicianUserId,
+            "Technician",
+            cancellationToken);
+        if (!outcome.IsEligible)
+            return Forbid();
+        if (outcome.ExistingSession != null)
+            return Conflict(new { error = "technician_already_working", sessionId = outcome.ExistingSession.Id });
+
+        return Ok(ToSessionResponse(outcome.NewSession!));
+    }
+
+    [HttpPost("technicians/{technicianUserId:guid}/attendance/end")]
+    public async Task<IActionResult> EndTechnicianWork(
+        Guid technicianUserId,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
+
+        if (await _staffSessions.GetAttendanceRoleAsync(technicianUserId, true, cancellationToken) != "Technician")
+            return Forbid();
+
+        var session = await _staffSessions.EndForUserAsync(technicianUserId, cancellationToken);
+        return session == null
+            ? Conflict(new { error = "technician_not_working" })
             : Ok(ToSessionResponse(session));
     }
 
     [HttpPut("staff/{staffUserId:guid}/sessions/{sessionId:guid}")]
+    [HttpPut("users/{staffUserId:guid}/sessions/{sessionId:guid}")]
     public async Task<IActionResult> CorrectSession(
         Guid staffUserId,
         Guid sessionId,
@@ -112,6 +193,15 @@ public sealed class WorkSummaryController : ControllerBase
         CancellationToken cancellationToken)
     {
         if (!await CanManageStaffAsync(cancellationToken))
+            return Forbid();
+
+        var attendanceRole = await _staffSessions.GetAttendanceRoleAsync(
+            staffUserId,
+            false,
+            cancellationToken);
+        if (attendanceRole == null ||
+            (attendanceRole == "Staff" && !await _featureService.IsEnabledAsync("attendance")) ||
+            (attendanceRole == "Technician" && !await _featureService.IsEnabledAsync("medicalImaging")))
             return Forbid();
 
         if (string.IsNullOrWhiteSpace(request.Reason) ||
@@ -145,6 +235,7 @@ public sealed class WorkSummaryController : ControllerBase
     }
 
     [HttpGet("staff/{staffUserId:guid}/hours")]
+    [HttpGet("users/{staffUserId:guid}/hours")]
     public async Task<IActionResult> GetStaffHours(
         Guid staffUserId,
         [FromQuery] DateTimeOffset? fromUtc,
@@ -155,6 +246,8 @@ public sealed class WorkSummaryController : ControllerBase
             return Forbid();
         if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
             return BadRequest(new { error = "valid_utc_range_required" });
+        if (!await HasAttendanceAccessForUserAsync(staffUserId, cancellationToken))
+            return Forbid();
 
         var summary = await _staffSessions.GetHoursSummaryAsync(
             staffUserId,
@@ -164,10 +257,43 @@ public sealed class WorkSummaryController : ControllerBase
         return summary == null ? NotFound() : Ok(summary);
     }
 
+    [HttpGet("staff/{staffUserId:guid}/payroll-settings")]
+    public async Task<IActionResult> GetStaffPayrollSettings(
+        Guid staffUserId,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("attendance"))
+            return Forbid();
+
+        var settings = await _staffSessions.GetPayrollConfigurationAsync(
+            staffUserId,
+            cancellationToken);
+        return settings == null ? NotFound() : Ok(settings);
+    }
+
+    [HttpPut("staff/{staffUserId:guid}/payroll-settings")]
+    public async Task<IActionResult> SetStaffPayrollSettings(
+        Guid staffUserId,
+        SetStaffPayrollConfigurationRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("attendance"))
+            return Forbid();
+
+        var settings = await _staffSessions.SetPayrollConfigurationAsync(
+            staffUserId,
+            request.HourlyRate,
+            cancellationToken);
+        return settings == null ? NotFound() : Ok(settings);
+    }
+
     [HttpGet("interpreter-rates")]
     public async Task<IActionResult> GetInterpreterRates(CancellationToken cancellationToken)
     {
-        if (!await CanManageStaffAsync(cancellationToken))
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
             return Forbid();
         return Ok(await _interpreterWork.GetRatesAsync(cancellationToken));
     }
@@ -179,7 +305,8 @@ public sealed class WorkSummaryController : ControllerBase
         SetInterpreterRateRequest request,
         CancellationToken cancellationToken)
     {
-        if (!await CanManageStaffAsync(cancellationToken))
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
             return Forbid();
         if (!IsSupportedPayrollModality(modality))
             return BadRequest(new { error = "unsupported_payroll_modality" });
@@ -197,7 +324,8 @@ public sealed class WorkSummaryController : ControllerBase
         Guid rateId,
         CancellationToken cancellationToken)
     {
-        if (!await CanManageStaffAsync(cancellationToken))
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
             return Forbid();
         return await _interpreterWork.DeactivateRateAsync(rateId, cancellationToken)
             ? NoContent()
@@ -211,7 +339,8 @@ public sealed class WorkSummaryController : ControllerBase
         [FromQuery] DateTimeOffset? toUtc,
         CancellationToken cancellationToken)
     {
-        if (!await CanManageStaffAsync(cancellationToken))
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
             return Forbid();
         if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
             return BadRequest(new { error = "valid_utc_range_required" });
@@ -229,6 +358,8 @@ public sealed class WorkSummaryController : ControllerBase
     {
         if (!await CanManageStaffAsync(cancellationToken))
             return Forbid();
+        if (!await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
         return Ok(await _technicianWork.GetRatesAsync(cancellationToken));
     }
 
@@ -240,6 +371,8 @@ public sealed class WorkSummaryController : ControllerBase
         CancellationToken cancellationToken)
     {
         if (!await CanManageStaffAsync(cancellationToken))
+            return Forbid();
+        if (!await _featureService.IsEnabledAsync("medicalImaging"))
             return Forbid();
         if (!IsSupportedPayrollModality(modality))
             return BadRequest(new { error = "unsupported_payroll_modality" });
@@ -259,6 +392,8 @@ public sealed class WorkSummaryController : ControllerBase
     {
         if (!await CanManageStaffAsync(cancellationToken))
             return Forbid();
+        if (!await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
         return await _technicianWork.DeactivateRateAsync(rateId, cancellationToken)
             ? NoContent()
             : NotFound();
@@ -273,6 +408,8 @@ public sealed class WorkSummaryController : ControllerBase
     {
         if (!await CanManageStaffAsync(cancellationToken))
             return Forbid();
+        if (!await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
         if (!fromUtc.HasValue || !toUtc.HasValue || fromUtc >= toUtc)
             return BadRequest(new { error = "valid_utc_range_required" });
 
@@ -284,17 +421,50 @@ public sealed class WorkSummaryController : ControllerBase
         return summary == null ? NotFound() : Ok(summary);
     }
 
-    private async Task<bool> IsCurrentUserStaffAsync(CancellationToken cancellationToken)
+    [HttpGet("technicians/{technicianUserId:guid}/payroll-settings")]
+    public async Task<IActionResult> GetTechnicianPayrollSettings(
+        Guid technicianUserId,
+        CancellationToken cancellationToken)
     {
-        return _tenant.TenantId != Guid.Empty &&
-            _tenant.UserId.HasValue &&
-            User.IsInRole("Staff") &&
-            await _context.Users.AsNoTracking().AnyAsync(user =>
-                user.Id == _tenant.UserId.Value &&
-                user.TenantId == _tenant.TenantId &&
-                user.Role == "Staff" &&
-                user.IsActive,
-                cancellationToken);
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
+
+        var settings = await _technicianWork.GetPayrollConfigurationAsync(
+            technicianUserId,
+            cancellationToken);
+        return settings == null ? NotFound() : Ok(settings);
+    }
+
+    [HttpPut("technicians/{technicianUserId:guid}/payroll-settings")]
+    public async Task<IActionResult> SetTechnicianPayrollSettings(
+        Guid technicianUserId,
+        SetTechnicianPayrollConfigurationRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await CanManageStaffAsync(cancellationToken) ||
+            !await _featureService.IsEnabledAsync("medicalImaging"))
+            return Forbid();
+
+        var settings = await _technicianWork.SetPayrollConfigurationAsync(
+            technicianUserId,
+            request.PaymentMethod,
+            request.HourlyRate,
+            cancellationToken);
+        return settings == null ? BadRequest(new { error = "invalid_technician_payroll_configuration" }) : Ok(settings);
+    }
+
+    private async Task<bool> HasAttendanceAccessForUserAsync(
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        var role = await _staffSessions.GetAttendanceRoleAsync(userId, false, cancellationToken);
+        return role switch
+        {
+            "Staff" => await _featureService.IsEnabledAsync("attendance"),
+            "Technician" => await _featureService.IsEnabledAsync("medicalImaging"),
+            _ => false,
+        };
     }
 
     private async Task<bool> CanManageStaffAsync(CancellationToken cancellationToken)

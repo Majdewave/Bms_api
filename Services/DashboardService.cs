@@ -1,7 +1,6 @@
 using Clienta.Api.Data;
 using Clienta.Api.Entities;
 using Microsoft.EntityFrameworkCore;
-using System.Runtime.InteropServices;
 
 namespace Clienta.Api.Services
 {
@@ -252,7 +251,7 @@ namespace Clienta.Api.Services
         public async Task<DashboardStats> GetDashboardStatsAsync()
         {
             var tenantId = _tenantContext!.TenantId;
-            var businessTimeZone = ResolveBusinessTimeZone();
+            var businessTimeZone = BusinessTimeZoneResolver.Resolve();
             var nowUtc = DateTime.UtcNow;
             var nowLocal = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, businessTimeZone);
             var localTodayStart = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, 0, 0, 0, DateTimeKind.Unspecified);
@@ -345,32 +344,6 @@ namespace Clienta.Api.Services
             };
         }
 
-        private static TimeZoneInfo ResolveBusinessTimeZone()
-        {
-            var primaryId = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                ? "Israel Standard Time"
-                : "Asia/Jerusalem";
-
-            var fallbackId = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                ? "Asia/Jerusalem"
-                : "Israel Standard Time";
-
-            try
-            {
-                return TimeZoneInfo.FindSystemTimeZoneById(primaryId);
-            }
-            catch
-            {
-                try
-                {
-                    return TimeZoneInfo.FindSystemTimeZoneById(fallbackId);
-                }
-                catch
-                {
-                    return TimeZoneInfo.Utc;
-                }
-            }
-        }
     }
 
     public class DashboardStats

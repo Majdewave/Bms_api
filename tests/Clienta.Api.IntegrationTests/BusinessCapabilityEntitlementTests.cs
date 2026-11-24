@@ -29,7 +29,11 @@ public class BusinessCapabilityEntitlementTests
         await using (db)
         await using (connection)
         {
-            var features = new FeatureService(db, tenantContext, new MedicalImagingEntitlementService(db));
+            var features = new FeatureService(
+                db,
+                tenantContext,
+                new MedicalImagingEntitlementService(db),
+                new AttendanceEntitlementService(db));
             Assert.AreEqual(expected, await features.IsEnabledAsync("quotes"));
             Assert.AreEqual(expected, await features.IsEnabledAsync("invoices"));
         }
@@ -58,7 +62,10 @@ public class BusinessCapabilityEntitlementTests
             });
             await db.SaveChangesAsync();
 
-            Assert.IsTrue(await new DepartmentFeatureResolver(db, new MedicalImagingEntitlementService(db))
+            Assert.IsTrue(await new DepartmentFeatureResolver(
+                    db,
+                    new MedicalImagingEntitlementService(db),
+                    new AttendanceEntitlementService(db))
                 .IsFeatureEnabledAsync(tenantId, departmentId, "quotesEnabled"));
         }
     }
@@ -72,7 +79,10 @@ public class BusinessCapabilityEntitlementTests
             await using (db)
             await using (connection)
             {
-                Assert.IsFalse(await new DepartmentFeatureResolver(db, new MedicalImagingEntitlementService(db))
+                Assert.IsFalse(await new DepartmentFeatureResolver(
+                        db,
+                        new MedicalImagingEntitlementService(db),
+                        new AttendanceEntitlementService(db))
                     .IsFeatureEnabledAsync(tenantId, null, "quotesEnabled"));
             }
         }
@@ -104,6 +114,100 @@ public class BusinessCapabilityEntitlementTests
     }
 
     [TestMethod]
+    public void AttendanceEntitlement_RequiresAnActiveTrialProOrEnterprisePlan()
+    {
+        var now = DateTime.UtcNow;
+
+        Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Trial, SubscriptionStatus.Trialing, now.AddDays(1), null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Trial, SubscriptionStatus.Trialing, now, null, false, now));
+        Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Enterprise, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Pro, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Pro, SubscriptionStatus.PastDue, null, null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Pro, SubscriptionStatus.Active, null, now, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Basic, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.Enterprise, SubscriptionStatus.Active, null, null, true, now));
+    }
+
+    [TestMethod]
+    public async Task AttendanceFeature_StaleFlagDoesNotBypassBasicPlan()
+    {
+        foreach (var plan in new[] { PlanType.Basic })
+        {
+            var (db, connection, tenantContext, tenantId) = await CreateTenantAsync(
+                null,
+                plan,
+                quotesEnabled: false,
+                invoicesEnabled: false,
+                subscriptionStatus: SubscriptionStatus.Active,
+                attendanceEnabled: true);
+            await using (db)
+            await using (connection)
+            {
+                var attendanceEntitlement = new AttendanceEntitlementService(db);
+                var featureService = new FeatureService(
+                    db,
+                    tenantContext,
+                    new MedicalImagingEntitlementService(db),
+                    attendanceEntitlement);
+                var resolver = new DepartmentFeatureResolver(
+                    db,
+                    new MedicalImagingEntitlementService(db),
+                    attendanceEntitlement);
+
+                Assert.IsFalse(await featureService.IsEnabledAsync("attendance"));
+                Assert.IsFalse((await featureService.GetEffectiveAsync()).AttendanceEnabled);
+                Assert.IsTrue(await resolver.IsFeatureEnabledAsync(
+                    tenantId,
+                    null,
+                    "attendanceEnabled"));
+                Assert.IsTrue((await db.TenantFeatures.SingleAsync()).AttendanceEnabled);
+            }
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow(PlanType.Trial, SubscriptionStatus.Trialing)]
+    [DataRow(PlanType.Pro, SubscriptionStatus.Active)]
+    [DataRow(PlanType.Enterprise, SubscriptionStatus.Active)]
+    public async Task AttendanceFeature_EntitledPlansStillHonorToggle(
+        PlanType plan,
+        SubscriptionStatus status)
+    {
+        var (db, connection, tenantContext, _) = await CreateTenantAsync(
+            null,
+            plan,
+            quotesEnabled: false,
+            invoicesEnabled: false,
+            subscriptionStatus: status,
+            trialEndsAt: plan == PlanType.Trial ? DateTime.UtcNow.AddDays(1) : null,
+            attendanceEnabled: true);
+        await using (db)
+        await using (connection)
+        {
+            var featureService = new FeatureService(
+                db,
+                tenantContext,
+                new MedicalImagingEntitlementService(db),
+                new AttendanceEntitlementService(db));
+            Assert.IsTrue(await featureService.IsEnabledAsync("attendance"));
+            Assert.IsTrue((await featureService.GetEffectiveAsync()).AttendanceEnabled);
+
+            var savedFeatures = await db.TenantFeatures.SingleAsync();
+            savedFeatures.AttendanceEnabled = false;
+            await db.SaveChangesAsync();
+            Assert.IsFalse(await featureService.IsEnabledAsync("attendance"));
+        }
+    }
+
+    [TestMethod]
     public async Task MedicalImagingFeature_BasicAndProCannotUseStaleEnabledFlags()
     {
         foreach (var plan in new[] { PlanType.Basic, PlanType.Pro })
@@ -119,13 +223,15 @@ public class BusinessCapabilityEntitlementTests
             await using (connection)
             {
                 var entitlementService = new MedicalImagingEntitlementService(db);
-                var featureService = new FeatureService(db, tenantContext, entitlementService);
-                var departmentResolver = new DepartmentFeatureResolver(db, entitlementService);
+                var attendanceEntitlementService = new AttendanceEntitlementService(db);
+                var featureService = new FeatureService(db, tenantContext, entitlementService, attendanceEntitlementService);
+                var departmentResolver = new DepartmentFeatureResolver(db, entitlementService, attendanceEntitlementService);
                 var userFeatureAccess = new UserDepartmentFeatureAccessService(
                     db,
                     tenantContext,
                     departmentResolver,
-                    entitlementService);
+                    entitlementService,
+                    attendanceEntitlementService);
 
                 Assert.IsFalse((await featureService.GetEffectiveAsync()).MedicalImagingEnabled);
                 Assert.IsFalse(await featureService.IsEnabledAsync("medicalImaging"));
@@ -165,13 +271,15 @@ public class BusinessCapabilityEntitlementTests
             await using (connection)
             {
                 var entitlementService = new MedicalImagingEntitlementService(db);
-                var featureService = new FeatureService(db, tenantContext, entitlementService);
-                var departmentResolver = new DepartmentFeatureResolver(db, entitlementService);
+                var attendanceEntitlementService = new AttendanceEntitlementService(db);
+                var featureService = new FeatureService(db, tenantContext, entitlementService, attendanceEntitlementService);
+                var departmentResolver = new DepartmentFeatureResolver(db, entitlementService, attendanceEntitlementService);
                 var userFeatureAccess = new UserDepartmentFeatureAccessService(
                     db,
                     tenantContext,
                     departmentResolver,
-                    entitlementService);
+                    entitlementService,
+                    attendanceEntitlementService);
 
                 Assert.IsTrue((await featureService.GetEffectiveAsync()).MedicalImagingEnabled);
                 Assert.IsTrue(await featureService.IsEnabledAsync("medicalImaging"));
@@ -219,7 +327,8 @@ public class BusinessCapabilityEntitlementTests
         DateTime? trialEndsAt = null,
         DateTime? subscriptionEndsAt = null,
         bool isSuspended = false,
-        bool medicalImagingEnabled = false)
+        bool medicalImagingEnabled = false,
+        bool attendanceEnabled = false)
     {
         var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -248,6 +357,7 @@ public class BusinessCapabilityEntitlementTests
             QuotesEnabled = quotesEnabled,
             InvoicesEnabled = invoicesEnabled,
             MedicalImagingEnabled = medicalImagingEnabled,
+            AttendanceEnabled = attendanceEnabled,
         });
         await db.SaveChangesAsync();
         return (db, connection, tenantContext, tenantId);

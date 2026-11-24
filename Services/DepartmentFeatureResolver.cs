@@ -25,18 +25,22 @@ public class DepartmentFeatureResolver : IDepartmentFeatureResolver
         "teamChatEnabled",
         "whatsAppEnabled",
         "notDocumentedEnabled",
-        "medicalImagingEnabled"
+        "medicalImagingEnabled",
+        "attendanceEnabled"
     ];
 
     private readonly AppDbContext _context;
     private readonly IMedicalImagingEntitlementService _medicalImagingEntitlementService;
+    private readonly IAttendanceEntitlementService _attendanceEntitlementService;
 
     public DepartmentFeatureResolver(
         AppDbContext context,
-        IMedicalImagingEntitlementService medicalImagingEntitlementService)
+        IMedicalImagingEntitlementService medicalImagingEntitlementService,
+        IAttendanceEntitlementService attendanceEntitlementService)
     {
         _context = context;
         _medicalImagingEntitlementService = medicalImagingEntitlementService;
+        _attendanceEntitlementService = attendanceEntitlementService;
     }
 
     public async Task<bool> IsFeatureEnabledAsync(Guid tenantId, Guid? departmentId, string featureKey, CancellationToken cancellationToken = default)
@@ -77,6 +81,7 @@ public class DepartmentFeatureResolver : IDepartmentFeatureResolver
         var tenantFeatures = await GetTenantFeaturesAsync(tenantId, cancellationToken);
         var businessCapabilitiesEnabled = await HasCurrentBusinessCapabilitiesAsync(tenantId, cancellationToken);
         var medicalImagingEntitled = await _medicalImagingEntitlementService.IsEntitledAsync(tenantId, cancellationToken);
+        var attendanceEntitled = await _attendanceEntitlementService.IsEntitledAsync(tenantId, cancellationToken);
 
         var existing = await _context.DepartmentFeatures
             .AsNoTracking()
@@ -92,6 +97,11 @@ public class DepartmentFeatureResolver : IDepartmentFeatureResolver
                     || IsTenantFeatureEnabled(tenantFeatures, key);
                 if (string.Equals(key, "medicalImagingEnabled", StringComparison.OrdinalIgnoreCase) &&
                     !medicalImagingEntitled)
+                {
+                    tenantEnabled = false;
+                }
+                if (string.Equals(key, "attendanceEnabled", StringComparison.OrdinalIgnoreCase) &&
+                    !attendanceEntitled)
                 {
                     tenantEnabled = false;
                 }
@@ -187,6 +197,7 @@ public class DepartmentFeatureResolver : IDepartmentFeatureResolver
             WhatsAppEnabled = false,
             NotDocumentedEnabled = true,
             MedicalImagingEnabled = false,
+            AttendanceEnabled = false,
         };
     }
 
@@ -219,6 +230,7 @@ public class DepartmentFeatureResolver : IDepartmentFeatureResolver
             "whatsAppEnabled" => tenantFeatures.WhatsAppEnabled,
             "notDocumentedEnabled" => tenantFeatures.NotDocumentedEnabled,
             "medicalImagingEnabled" => tenantFeatures.MedicalImagingEnabled,
+            "attendanceEnabled" => tenantFeatures.AttendanceEnabled,
             _ => true,
         };
     }

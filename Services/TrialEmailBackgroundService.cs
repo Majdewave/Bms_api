@@ -51,7 +51,8 @@ public class TrialEmailBackgroundService : BackgroundService
                     tenant.Name,
                     tenant.Subdomain,
                     daysLeft,
-                    tenant.Id
+                    tenant.Id,
+                    tenant.PreferredLanguage
                 );
             }
 
@@ -62,7 +63,8 @@ public class TrialEmailBackgroundService : BackgroundService
                     tenant.OwnerUser.Email,
                     tenant.Name,
                     tenant.Subdomain,
-                    tenant.Id
+                    tenant.Id,
+                    tenant.PreferredLanguage
                 );
 
                 tenant.IsTrialExpiredEmailSent = true;

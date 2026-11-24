@@ -164,9 +164,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 },
                 new[]
                 {
-                    "תקופת הניסיון המודרכת ל-21 יום תתחיל.",
-                    "יישלח אליך מייל נוסף.",
-                    "ניתן יהיה להתחבר מיד ולהתחיל לעבוד עם Clienta."
+                    "תקופת הניסיון תתחיל לאחר אישור החשבון."
                 },
                 "אין צורך לבצע שום פעולה בשלב זה. נעדכן אותך מיד כשהחשבון יאושר.",
                 "לאתר Clienta",
@@ -195,9 +193,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 },
                 new[]
                 {
-                    "ستبدأ تجربتك الإرشادية لمدة 21 يومًا.",
-                    "ستتلقى رسالة بريد إلكتروني إضافية.",
-                    "ستتمكن من تسجيل الدخول فورًا والبدء باستخدام Clienta."
+                    "ستبدأ فترتك التجريبية بعد الموافقة على الحساب."
                 },
                 "لا يلزم منك أي إجراء في هذه المرحلة. سنبلغك فور اعتماد حسابك.",
                 "زيارة موقع Clienta",
@@ -226,9 +222,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 },
                 new[]
                 {
-                    "Your 21-Day Guided Trial will begin.",
-                    "You will receive another email.",
-                    "You can immediately log in and start using Clienta."
+                    "Your trial will begin after your account is approved."
                 },
                 "No action is required from you at this stage. We will notify you as soon as your account is approved.",
                 "Visit Clienta Website",
@@ -260,7 +254,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 new[]
                 {
                     "ברכות! החשבון שלך אושר.",
-                    "תקופת הניסיון המודרכת ל-21 יום התחילה עכשיו.",
+                    "תקופת הניסיון שלך התחילה.",
                     "אפשר להתחבר ולהתחיל לנהל את העסק שלך מיד."
                 },
                 Array.Empty<string>(),
@@ -283,7 +277,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 new[]
                 {
                     "تهانينا! تمت الموافقة على حسابك.",
-                    "بدأت الآن تجربتك الإرشادية لمدة 21 يومًا.",
+                    "بدأت فترتك التجريبية.",
                     "يمكنك تسجيل الدخول والبدء في إدارة أعمالك فورًا."
                 },
                 Array.Empty<string>(),
@@ -306,7 +300,7 @@ public class OnboardingLocalizationService : IOnboardingLocalizationService
                 new[]
                 {
                     "Congratulations! Your account has been approved.",
-                    "Your 21-Day Guided Trial has now started.",
+                    "Your trial has now started.",
                     "You can now log in and begin managing your business."
                 },
                 Array.Empty<string>(),

@@ -199,10 +199,94 @@ public class ImagingInterpretationsController : ControllerBase
                     document.TenantId == _tenant.TenantId &&
                     document.InterpretationRequestId == request.Id &&
                     document.Version == 1 &&
-                    !document.IsDeleted)))
+                    !document.IsDeleted),
+                request.SentToClientAt,
+                request.SentToClientByUserId))
             .FirstOrDefaultAsync(cancellationToken);
 
         return interpretationRequest == null ? NotFound() : Ok(interpretationRequest);
+    }
+
+    [HttpPatch("interpretation-requests/{requestId:guid}/delivery-status")]
+    [Authorize(Roles = "Admin,Manager,Staff")]
+    public async Task<IActionResult> UpdateDeliveryStatus(
+        Guid requestId,
+        UpdateInterpretationDeliveryStatusRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!User.IsInRole("Admin") &&
+            !User.IsInRole("Manager") &&
+            !User.IsInRole("Staff"))
+        {
+            return Forbid();
+        }
+        if (_tenant.TenantId == Guid.Empty || _tenant.UserId == null)
+            return Unauthorized();
+
+        var interpretationRequest = await _context.InterpretationRequests
+            .FirstOrDefaultAsync(item =>
+                item.Id == requestId &&
+                item.TenantId == _tenant.TenantId &&
+                item.ImagingOrder.TenantId == _tenant.TenantId,
+                cancellationToken);
+        if (interpretationRequest == null)
+            return NotFound();
+        if (!string.Equals(
+                interpretationRequest.Status,
+                InterpretationRequestStatuses.Completed,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = "interpretation_not_completed" });
+        }
+
+        if (request.IsSent)
+        {
+            interpretationRequest.SentToClientAt ??= DateTime.UtcNow;
+            interpretationRequest.SentToClientByUserId ??= _tenant.UserId.Value;
+        }
+        else
+        {
+            interpretationRequest.SentToClientAt = null;
+            interpretationRequest.SentToClientByUserId = null;
+        }
+
+        await _context.SaveChangesAsync(cancellationToken);
+
+        var updated = await QueryRequests()
+            .Where(item => item.Id == requestId)
+            .Select(item => new InterpretationRequestDto(
+                item.Id,
+                item.ImagingOrderId,
+                item.ImagingStudyId,
+                item.AssignedInterpreterId,
+                item.AssignedInterpreter.FullName ?? string.Empty,
+                _context.InterpretationReports
+                    .Where(report =>
+                        report.TenantId == _tenant.TenantId &&
+                        report.InterpretationRequestId == item.Id)
+                    .Select(report => new InterpretationReportDto(
+                        report.Id,
+                        report.Content,
+                        report.CreatedAt,
+                        report.UpdatedAt))
+                    .FirstOrDefault(),
+                item.Status,
+                item.RequestedAt,
+                item.RequestedByUserId,
+                item.StartedAt,
+                item.CompletedAt,
+                item.CreatedAt,
+                item.UpdatedAt,
+                _context.InterpretationReportDocuments.Any(document =>
+                    document.TenantId == _tenant.TenantId &&
+                    document.InterpretationRequestId == item.Id &&
+                    document.Version == 1 &&
+                    !document.IsDeleted),
+                item.SentToClientAt,
+                item.SentToClientByUserId))
+            .FirstAsync(cancellationToken);
+
+        return Ok(updated);
     }
 
     [HttpDelete("orders/{imagingOrderId:guid}/interpretation-request")]
@@ -311,7 +395,9 @@ public class ImagingInterpretationsController : ControllerBase
                 request.Status,
                 request.RequestedAt,
                 request.StartedAt,
-                request.CompletedAt))
+                request.CompletedAt,
+                request.SentToClientAt,
+                request.SentToClientByUserId))
             .ToListAsync(cancellationToken);
 
         return Ok(requests);
@@ -345,5 +431,7 @@ public class ImagingInterpretationsController : ControllerBase
         request.CompletedAt,
         request.CreatedAt,
         request.UpdatedAt,
-        false);
+        false,
+        request.SentToClientAt,
+        request.SentToClientByUserId);
 }

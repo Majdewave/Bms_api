@@ -18,10 +18,10 @@ public sealed class DevelopmentEmailService : IEmailService
 
     public Task SendEmailAsync(string email, string subject, string body) => SuppressAsync("email");
 
-    public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId) =>
+    public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en") =>
         SuppressAsync("trial reminder");
 
-    public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId) =>
+    public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en") =>
         SuppressAsync("trial expiry");
 
     private Task SuppressAsync(string operation)

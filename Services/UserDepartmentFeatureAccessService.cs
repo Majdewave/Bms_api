@@ -18,6 +18,7 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
     private readonly ITenantContext _tenantContext;
     private readonly IDepartmentFeatureResolver _departmentFeatureResolver;
     private readonly IMedicalImagingEntitlementService _medicalImagingEntitlementService;
+    private readonly IAttendanceEntitlementService _attendanceEntitlementService;
 
     private static readonly string[] FirstConsumerFeatureKeys =
     [
@@ -30,19 +31,22 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
         "teamChatEnabled",
         "whatsAppEnabled",
         "notDocumentedEnabled",
-        "medicalImagingEnabled"
+        "medicalImagingEnabled",
+        "attendanceEnabled"
     ];
 
     public UserDepartmentFeatureAccessService(
         AppDbContext db,
         ITenantContext tenantContext,
         IDepartmentFeatureResolver departmentFeatureResolver,
-        IMedicalImagingEntitlementService medicalImagingEntitlementService)
+        IMedicalImagingEntitlementService medicalImagingEntitlementService,
+        IAttendanceEntitlementService attendanceEntitlementService)
     {
         _db = db;
         _tenantContext = tenantContext;
         _departmentFeatureResolver = departmentFeatureResolver;
         _medicalImagingEntitlementService = medicalImagingEntitlementService;
+        _attendanceEntitlementService = attendanceEntitlementService;
     }
 
     public async Task<bool> CanCurrentUserAccessFeatureAsync(string featureKey)
@@ -62,6 +66,11 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
 
         if (IsMedicalImagingFeature(featureKey) &&
             !await _medicalImagingEntitlementService.IsEntitledAsync(tenantId))
+        {
+            return false;
+        }
+        if (IsAttendanceFeature(featureKey) &&
+            !await _attendanceEntitlementService.IsEntitledAsync(tenantId))
         {
             return false;
         }
@@ -109,6 +118,11 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
         {
             return false;
         }
+        if (IsAttendanceFeature(featureKey) &&
+            !await _attendanceEntitlementService.IsEntitledAsync(tenantId))
+        {
+            return false;
+        }
 
         var departmentIds = await _db.StaffDepartments
             .AsNoTracking()
@@ -151,6 +165,7 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
                 false,
                 false,
                 false,
+                false,
                 false
             );
         }
@@ -172,11 +187,16 @@ public class UserDepartmentFeatureAccessService : IUserDepartmentFeatureAccessSe
             results["teamChatEnabled"],
             results["whatsAppEnabled"],
             results["notDocumentedEnabled"],
-            results["medicalImagingEnabled"]
+            results["medicalImagingEnabled"],
+            results["attendanceEnabled"]
         );
     }
 
     private static bool IsMedicalImagingFeature(string featureKey) =>
         string.Equals(featureKey.Trim(), "medicalImagingEnabled", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(featureKey.Trim(), "medicalImaging", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsAttendanceFeature(string featureKey) =>
+        string.Equals(featureKey.Trim(), "attendanceEnabled", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(featureKey.Trim(), "attendance", StringComparison.OrdinalIgnoreCase);
 }

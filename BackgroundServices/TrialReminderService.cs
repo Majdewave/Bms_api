@@ -80,7 +80,8 @@ public class TrialReminderService : BackgroundService
                         tenant.Name,
                         tenant.Subdomain,
                         7, 
-                        tenant.Id
+                        tenant.Id,
+                        tenant.PreferredLanguage
                         );
                     _logger.LogInformation("Sent 7-day reminder to {Email}", adminEmail);
                 }
@@ -93,7 +94,8 @@ public class TrialReminderService : BackgroundService
                         tenant.Name,
                         tenant.Subdomain,
                         2, 
-                        tenant.Id
+                        tenant.Id,
+                        tenant.PreferredLanguage
                         );
                     _logger.LogInformation("Sent 2-day reminder to {Email}", adminEmail);
                 }
@@ -107,7 +109,8 @@ public class TrialReminderService : BackgroundService
                         adminEmail,
                         tenant.Name,
                         tenant.Subdomain,
-                        tenant.Id
+                        tenant.Id,
+                        tenant.PreferredLanguage
                         );
                     _logger.LogInformation("Trial expired for {TenantName}, account suspended", tenant.Name);
                 }

@@ -134,6 +134,12 @@ public sealed class TechnicianPayrollTests
         await using var context = fixture.CreateContext();
         var technician = CreateTechnician(fixture);
         context.Users.Add(technician);
+        context.BusinessUsers.Add(new BusinessUser
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = technician.Id,
+        });
         context.TechnicianWorkItems.Add(new TechnicianWorkItem
         {
             Id = Guid.NewGuid(),
@@ -148,9 +154,17 @@ public sealed class TechnicianPayrollTests
             RateAmount = 20,
             Currency = "ILS",
         });
+        context.StaffWorkSessions.Add(CreateSession(
+            fixture,
+            technician.Id,
+            fixture.Study.ReceivedAt.AddHours(1),
+            fixture.Study.ReceivedAt.AddHours(2)));
         await context.SaveChangesAsync();
 
-        var overview = await new WorkSummaryOverviewService(context, fixture.TenantContext)
+        var overview = await new WorkSummaryOverviewService(
+                context,
+                fixture.TenantContext,
+                new TechnicianWorkSummaryService(context, fixture.TenantContext))
             .GetOverviewAsync(
                 new DateTimeOffset(fixture.Study.ReceivedAt.AddMinutes(-1)),
                 new DateTimeOffset(fixture.Study.ReceivedAt.AddDays(1)),
@@ -163,7 +177,159 @@ public sealed class TechnicianPayrollTests
         Assert.AreEqual(0, member.ExaminationsWithoutRate);
         Assert.AreEqual(1, member.XRayCount);
         Assert.AreEqual(20m, member.PayableByCurrency.Single().Amount);
-        Assert.IsNull(member.TotalWorkedMinutes);
+        Assert.AreEqual(60L, member.TotalWorkedMinutes);
+        Assert.AreEqual(1, member.CompletedSessions);
+        Assert.AreEqual(1, member.WorkingDays);
+        Assert.IsFalse(member.IsClockedIn);
+    }
+
+    [TestMethod]
+    public async Task HourlyTechnicianPayableUsesCompletedHoursAndRetainsExamCounts()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("DX");
+        await using var context = fixture.CreateContext();
+        var technician = CreateTechnician(fixture);
+        context.Users.Add(technician);
+        var now = DateTime.UtcNow;
+        var from = new DateTimeOffset(now.AddDays(-1));
+        var to = new DateTimeOffset(now.AddDays(1));
+        context.TechnicianPayrollConfigurations.Add(new TechnicianPayrollConfiguration
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            TechnicianUserId = technician.Id,
+            PaymentMethod = TechnicianPaymentMethods.Hourly,
+            HourlyRate = 55m,
+            Currency = "ILS",
+            EffectiveAt = now.AddDays(-1),
+            CreatedByUserId = fixture.Admin.Id,
+        });
+        context.TechnicianWorkItems.Add(CreateWorkItem(fixture, technician.Id, now.AddHours(-1), 500m));
+        context.StaffWorkSessions.Add(CreateSession(fixture, technician.Id, now.AddHours(-2), now.AddMinutes(-30)));
+        await context.SaveChangesAsync();
+
+        var summary = await new TechnicianWorkSummaryService(context, fixture.TenantContext)
+            .GetSummaryAsync(technician.Id, from, to, CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(TechnicianPaymentMethods.Hourly, summary.PaymentMethod);
+        Assert.AreEqual(55m, summary.HourlyRate);
+        Assert.AreEqual(90L, summary.CompletedWorkMinutes);
+        Assert.AreEqual(1, summary.TotalExaminations);
+        Assert.AreEqual(500m, summary.Items.Single().RateAmount);
+        Assert.AreEqual(82.5m, summary.PayableByCurrency.Single().Amount);
+    }
+
+    [TestMethod]
+    public async Task HourlyTechnicianUsesFullCrossMidnightDurationAndPrecisePayrollMinutes()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var technician = CreateTechnician(fixture);
+        var startUtc = new DateTimeOffset(2026, 11, 21, 23, 22, 20, TimeSpan.FromHours(2)).UtcDateTime;
+        var endUtc = new DateTimeOffset(2026, 11, 22, 0, 36, 9, TimeSpan.FromHours(2)).UtcDateTime;
+        context.Users.Add(technician);
+        context.BusinessUsers.Add(new BusinessUser
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            UserId = technician.Id,
+        });
+        context.TechnicianPayrollConfigurations.Add(new TechnicianPayrollConfiguration
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            TechnicianUserId = technician.Id,
+            PaymentMethod = TechnicianPaymentMethods.Hourly,
+            HourlyRate = 60m,
+            Currency = "ILS",
+            EffectiveAt = startUtc.AddHours(-1),
+            CreatedByUserId = fixture.Admin.Id,
+        });
+        context.StaffWorkSessions.Add(CreateSession(fixture, technician.Id, startUtc, endUtc));
+        await context.SaveChangesAsync();
+
+        var dayStart = new DateTimeOffset(2026, 11, 22, 0, 0, 0, TimeSpan.FromHours(2));
+        var dayEnd = new DateTimeOffset(2026, 11, 23, 0, 0, 0, TimeSpan.FromHours(2));
+        var summary = await new TechnicianWorkSummaryService(context, fixture.TenantContext)
+            .GetSummaryAsync(technician.Id, dayStart, dayEnd, CancellationToken.None);
+        var overview = await new WorkSummaryOverviewService(
+                context,
+                fixture.TenantContext,
+                new TechnicianWorkSummaryService(context, fixture.TenantContext))
+            .GetOverviewAsync(dayStart, dayEnd, CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(74L, summary.CompletedWorkMinutes);
+        Assert.AreEqual(73.82m, summary.PayableByCurrency.Single().Amount);
+        var member = overview.Members.Single(item => item.UserId == technician.Id);
+        Assert.AreEqual(74L, member.TotalWorkedMinutes);
+        Assert.AreEqual(1, member.WorkingDays);
+        Assert.AreEqual(73.82m, member.PayableByCurrency.Single().Amount);
+    }
+
+    [TestMethod]
+    public async Task MissingHourlyRateIsUnconfiguredWhileSessionsAndExamsRemainVisible()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("US");
+        await using var context = fixture.CreateContext();
+        var technician = CreateTechnician(fixture);
+        context.Users.Add(technician);
+        var now = DateTime.UtcNow;
+        context.TechnicianPayrollConfigurations.Add(new TechnicianPayrollConfiguration
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            TechnicianUserId = technician.Id,
+            PaymentMethod = TechnicianPaymentMethods.Hourly,
+            HourlyRate = null,
+            Currency = "ILS",
+            EffectiveAt = now.AddDays(-1),
+            CreatedByUserId = fixture.Admin.Id,
+        });
+        context.TechnicianWorkItems.Add(CreateWorkItem(fixture, technician.Id, now.AddHours(-1), null));
+        context.StaffWorkSessions.Add(CreateSession(fixture, technician.Id, now.AddHours(-3), now.AddHours(-1)));
+        await context.SaveChangesAsync();
+
+        var summary = await new TechnicianWorkSummaryService(context, fixture.TenantContext)
+            .GetSummaryAsync(
+                technician.Id,
+                new DateTimeOffset(now.AddDays(-1)),
+                new DateTimeOffset(now.AddDays(1)),
+                CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(TechnicianPaymentMethods.Hourly, summary.PaymentMethod);
+        Assert.IsNull(summary.HourlyRate);
+        Assert.AreEqual(120L, summary.CompletedWorkMinutes);
+        Assert.AreEqual(1, summary.TotalExaminations);
+        Assert.AreEqual(0, summary.PayableByCurrency.Count);
+    }
+
+    [TestMethod]
+    public async Task PerExamTechnicianPayableDoesNotIncludeCompletedWorkHours()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("CR");
+        await using var context = fixture.CreateContext();
+        var technician = CreateTechnician(fixture);
+        context.Users.Add(technician);
+        var now = DateTime.UtcNow;
+        context.TechnicianWorkItems.Add(CreateWorkItem(fixture, technician.Id, now.AddHours(-1), 25m));
+        context.StaffWorkSessions.Add(CreateSession(fixture, technician.Id, now.AddHours(-3), now.AddHours(-1)));
+        await context.SaveChangesAsync();
+
+        var summary = await new TechnicianWorkSummaryService(context, fixture.TenantContext)
+            .GetSummaryAsync(
+                technician.Id,
+                new DateTimeOffset(now.AddDays(-1)),
+                new DateTimeOffset(now.AddDays(1)),
+                CancellationToken.None);
+
+        Assert.IsNotNull(summary);
+        Assert.AreEqual(TechnicianPaymentMethods.PerExam, summary.PaymentMethod);
+        Assert.AreEqual(1, summary.TotalExaminations);
+        Assert.AreEqual(0L, summary.CompletedWorkMinutes);
+        Assert.AreEqual(25m, summary.PayableByCurrency.Single().Amount);
     }
 
     [DataTestMethod]
@@ -186,6 +352,40 @@ public sealed class TechnicianPayrollTests
         PasswordHash = "hash",
         Role = "Technician",
         IsActive = true,
+    };
+
+    private static TechnicianWorkItem CreateWorkItem(
+        WorkSummaryFixture fixture,
+        Guid technicianUserId,
+        DateTime performedAt,
+        decimal? rateAmount) => new()
+    {
+        Id = Guid.NewGuid(),
+        TenantId = fixture.Tenant.Id,
+        ImagingOrderId = fixture.Order.Id,
+        ImagingStudyId = fixture.Study.Id,
+        TechnicianUserId = technicianUserId,
+        PerformedAt = performedAt,
+        OriginalModality = fixture.Study.Modality,
+        PayrollModality = TechnicianWorkSummaryService.NormalizePayrollModality(fixture.Study.Modality),
+        AccessionNumber = fixture.Order.AccessionNumber,
+        RateAmount = rateAmount,
+        Currency = rateAmount.HasValue ? "ILS" : null,
+    };
+
+    private static StaffWorkSession CreateSession(
+        WorkSummaryFixture fixture,
+        Guid technicianUserId,
+        DateTime clockInAt,
+        DateTime clockOutAt) => new()
+    {
+        Id = Guid.NewGuid(),
+        TenantId = fixture.Tenant.Id,
+        UserId = technicianUserId,
+        CreatedByUserId = fixture.Admin.Id,
+        ClockOutByUserId = fixture.Admin.Id,
+        ClockInAt = clockInAt,
+        ClockOutAt = clockOutAt,
     };
 
     private static async Task<ImagingSeries> AddReceivedInstanceAsync(

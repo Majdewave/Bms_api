@@ -7,8 +7,8 @@ public interface IEmailService
     Task SendInviteEmailAsync(string email, string inviteLink);
     Task SendPasswordResetEmailAsync(string email, string resetLink);
     Task SendEmailAsync(string email, string subject, string body);
-    Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId);
-    Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId);
+    Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en");
+    Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en");
 }
 
 public class SmtpEmailService : IEmailService
@@ -19,6 +19,7 @@ public class SmtpEmailService : IEmailService
     private readonly string _smtpPassword;
     private readonly string _fromEmail;
     private readonly string _fromName;
+    private readonly string _appBaseUrl;
 
     public SmtpEmailService(IConfiguration config)
     {
@@ -28,6 +29,7 @@ public class SmtpEmailService : IEmailService
         _smtpPassword = config["Email:SmtpPassword"] ?? "";
         _fromEmail = config["Email:FromEmail"] ?? throw new InvalidOperationException("Email:FromEmail not configured");
         _fromName = config["Email:FromName"] ?? "BMS";
+        _appBaseUrl = (config["App:BaseUrl"] ?? "https://clienta.digitalpenpro.com").TrimEnd('/');
     }
 
     public async Task SendInviteEmailAsync(string email, string inviteLink)
@@ -61,50 +63,22 @@ public class SmtpEmailService : IEmailService
         await SendEmailCoreAsync(email, subject, body);
     }
 
-    public async Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId)
+    public async Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en")
     {
-        var subject = $"Your Trial Expires in {daysLeft} Days";
-        var upgradeUrl = $"https://clienta.digitalpenpro.com/upgrade?tenantId={tenantId}";
+        var content = ClientaCustomerEmailTemplates.BuildTrialReminder(
+            language,
+            companyName,
+            daysLeft,
+            $"{_appBaseUrl}/billing");
 
-        var body = $@"
-            <h2>Hello {companyName}!</h2>
-            <p>Your trial period will end in <strong>{daysLeft} days</strong>.</p>
-            <p>Don't lose access to your account! Upgrade now to continue using all features.</p>
-            <p><a href='{upgradeUrl}' style='background-color: #4CAF50; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;'>Upgrade Now</a></p>
-            <p>What you'll get with Pro:</p>
-            <ul>
-                <li>✅ Unlimited users</li>
-                <li>✅ Unlimited messages</li>
-                <li>✅ Custom branding</li>
-                <li>✅ 24/7 Priority support</li>
-            </ul>
-            <p>Questions? Reply to this email.</p>
-        ";
-
-        await SendEmailCoreAsync(email, subject, body);
+        await SendEmailCoreAsync(email, content.Subject, content.HtmlBody);
     }
 
-    public async Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId)
+    public async Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en")
     {
-        var subject = "Your Trial Has Expired";
-        var upgradeUrl = $"https://clienta.digitalpenpro.com/upgrade?tenantId={tenantId}";
+        var content = ClientaCustomerEmailTemplates.BuildTrialExpired(language, companyName, $"{_appBaseUrl}/billing");
 
-        var body = $@"
-            <h2>Hello {companyName}!</h2>
-            <p>Your trial period has ended and your account has been suspended.</p>
-            <p>To restore access to your account, please upgrade to our Pro plan.</p>
-            <p><a href='{upgradeUrl}' style='background-color: #f44336; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;'>Upgrade Now to Restore Access</a></p>
-            <p>Pro Plan includes:</p>
-            <ul>
-                <li>✅ Unlimited users</li>
-                <li>✅ Unlimited messages</li>
-                <li>✅ Custom branding</li>
-                <li>✅ 24/7 Priority support</li>
-            </ul>
-            <p>We'd love to have you back!</p>
-        ";
-
-        await SendEmailCoreAsync(email, subject, body);
+        await SendEmailCoreAsync(email, content.Subject, content.HtmlBody);
     }
 
     private async Task SendEmailCoreAsync(string toEmail, string subject, string htmlBody)

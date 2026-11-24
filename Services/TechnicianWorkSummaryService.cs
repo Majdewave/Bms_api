@@ -8,6 +8,14 @@ namespace Clienta.Api.Services;
 public interface ITechnicianWorkSummaryService
 {
     Task<IReadOnlyList<TechnicianRateResponse>> GetRatesAsync(CancellationToken cancellationToken);
+    Task<TechnicianPayrollConfigurationResponse?> GetPayrollConfigurationAsync(
+        Guid technicianUserId,
+        CancellationToken cancellationToken);
+    Task<TechnicianPayrollConfigurationResponse?> SetPayrollConfigurationAsync(
+        Guid technicianUserId,
+        string paymentMethod,
+        decimal? hourlyRate,
+        CancellationToken cancellationToken);
     Task<TechnicianRateResponse?> SetRateAsync(
         Guid technicianUserId,
         string modality,
@@ -57,6 +65,110 @@ public sealed class TechnicianWorkSummaryService : ITechnicianWorkSummaryService
             StaffWorkSessionService.ToUtcOffset(item.Rate.CreatedAt),
             StaffWorkSessionService.ToUtcOffset(item.Rate.UpdatedAt)))
             .ToArray();
+    }
+
+    public async Task<TechnicianPayrollConfigurationResponse?> GetPayrollConfigurationAsync(
+        Guid technicianUserId,
+        CancellationToken cancellationToken)
+    {
+        if (_tenant.TenantId == Guid.Empty ||
+            !await _context.Users.AsNoTracking().AnyAsync(user =>
+                user.Id == technicianUserId &&
+                user.TenantId == _tenant.TenantId &&
+                user.Role == "Technician",
+                cancellationToken))
+        {
+            return null;
+        }
+
+        var current = await _context.TechnicianPayrollConfigurations
+            .AsNoTracking()
+            .Where(item =>
+                item.TenantId == _tenant.TenantId &&
+                item.TechnicianUserId == technicianUserId)
+            .OrderByDescending(item => item.EffectiveAt)
+            .FirstOrDefaultAsync(cancellationToken);
+        var currency = current?.Currency ?? await GetTenantCurrencyAsync(cancellationToken);
+
+        return new TechnicianPayrollConfigurationResponse(
+            technicianUserId,
+            current?.PaymentMethod ?? TechnicianPaymentMethods.PerExam,
+            current?.HourlyRate,
+            currency,
+            current == null ? null : StaffWorkSessionService.ToUtcOffset(current.EffectiveAt));
+    }
+
+    public async Task<TechnicianPayrollConfigurationResponse?> SetPayrollConfigurationAsync(
+        Guid technicianUserId,
+        string paymentMethod,
+        decimal? hourlyRate,
+        CancellationToken cancellationToken)
+    {
+        if (_tenant.TenantId == Guid.Empty ||
+            !_tenant.UserId.HasValue ||
+            hourlyRate < 0 ||
+            !TryNormalizePaymentMethod(paymentMethod, out var normalizedMethod))
+        {
+            return null;
+        }
+
+        var technician = await _context.Users.AsNoTracking().AnyAsync(user =>
+            user.Id == technicianUserId &&
+            user.TenantId == _tenant.TenantId &&
+            user.Role == "Technician",
+            cancellationToken);
+        if (!technician)
+            return null;
+
+        var currency = await GetTenantCurrencyAsync(cancellationToken);
+        var latest = await _context.TechnicianPayrollConfigurations
+            .Where(item =>
+                item.TenantId == _tenant.TenantId &&
+                item.TechnicianUserId == technicianUserId)
+            .OrderByDescending(item => item.EffectiveAt)
+            .FirstOrDefaultAsync(cancellationToken);
+        var normalizedHourlyRate = normalizedMethod == TechnicianPaymentMethods.Hourly
+            ? hourlyRate
+            : null;
+
+        if (latest != null &&
+            latest.PaymentMethod == normalizedMethod &&
+            latest.HourlyRate == normalizedHourlyRate &&
+            latest.Currency == currency)
+        {
+            return new TechnicianPayrollConfigurationResponse(
+                technicianUserId,
+                latest.PaymentMethod,
+                latest.HourlyRate,
+                latest.Currency,
+                StaffWorkSessionService.ToUtcOffset(latest.EffectiveAt));
+        }
+
+        var now = DateTime.UtcNow;
+        var effectiveAt = latest != null && latest.EffectiveAt >= now
+            ? latest.EffectiveAt.AddTicks(1)
+            : now;
+        var configuration = new TechnicianPayrollConfiguration
+        {
+            Id = Guid.NewGuid(),
+            TenantId = _tenant.TenantId,
+            TechnicianUserId = technicianUserId,
+            PaymentMethod = normalizedMethod,
+            HourlyRate = normalizedHourlyRate,
+            Currency = currency,
+            EffectiveAt = effectiveAt,
+            CreatedByUserId = _tenant.UserId.Value,
+            CreatedAt = now,
+        };
+        _context.TechnicianPayrollConfigurations.Add(configuration);
+        await _context.SaveChangesAsync(cancellationToken);
+
+        return new TechnicianPayrollConfigurationResponse(
+            technicianUserId,
+            configuration.PaymentMethod,
+            configuration.HourlyRate,
+            configuration.Currency,
+            StaffWorkSessionService.ToUtcOffset(configuration.EffectiveAt));
     }
 
     public async Task<TechnicianRateResponse?> SetRateAsync(
@@ -234,6 +346,33 @@ public sealed class TechnicianWorkSummaryService : ITechnicianWorkSummaryService
                 item.PerformedAt < toUtc.UtcDateTime)
             .OrderBy(item => item.PerformedAt)
             .ToListAsync(cancellationToken);
+        var sessions = await _context.StaffWorkSessions
+            .AsNoTracking()
+            .Where(session =>
+                session.TenantId == _tenant.TenantId &&
+                session.UserId == technicianUserId &&
+                session.ClockOutAt.HasValue &&
+                session.ClockInAt < toUtc.UtcDateTime &&
+                session.ClockOutAt.Value > fromUtc.UtcDateTime)
+            .Select(session => new
+            {
+                session.ClockInAt,
+                ClockOutAt = session.ClockOutAt!.Value,
+            })
+            .ToListAsync(cancellationToken);
+        var sessionConfigurationCutoff = sessions.Count == 0
+            ? toUtc.UtcDateTime
+            : sessions.Max(session => session.ClockOutAt) > toUtc.UtcDateTime
+                ? sessions.Max(session => session.ClockOutAt)
+                : toUtc.UtcDateTime;
+        var configurations = await _context.TechnicianPayrollConfigurations
+            .AsNoTracking()
+            .Where(item =>
+                item.TenantId == _tenant.TenantId &&
+                item.TechnicianUserId == technicianUserId &&
+                item.EffectiveAt < sessionConfigurationCutoff)
+            .OrderBy(item => item.EffectiveAt)
+            .ToListAsync(cancellationToken);
 
         var items = storedItems.Select(item => new TechnicianWorkItemResponse(
                 item.Id,
@@ -252,15 +391,54 @@ public sealed class TechnicianWorkSummaryService : ITechnicianWorkSummaryService
             .OrderBy(group => group.Key)
             .Select(group => new InterpreterModalityCountResponse(group.Key, group.Count()))
             .ToArray();
-        var payable = items
+        var payableAmounts = items
+            .Where(item => GetPaymentMethodAt(configurations, item.PerformedAt.UtcDateTime) == TechnicianPaymentMethods.PerExam)
             .Where(item => item.RateAmount.HasValue && !string.IsNullOrWhiteSpace(item.Currency))
-            .GroupBy(item => item.Currency!, StringComparer.OrdinalIgnoreCase)
+            .Select(item => (Currency: item.Currency!, Amount: item.RateAmount!.Value))
+            .ToList();
+        decimal totalHourlyMinutes = 0;
+        foreach (var session in sessions)
+        {
+            var start = session.ClockInAt;
+            var end = session.ClockOutAt;
+            var boundaries = configurations
+                .Where(item => item.EffectiveAt > start && item.EffectiveAt < end)
+                .Select(item => item.EffectiveAt)
+                .Prepend(start)
+                .Append(end)
+                .Distinct()
+                .OrderBy(value => value)
+                .ToArray();
+            for (var index = 0; index < boundaries.Length - 1; index++)
+            {
+                var segmentStart = boundaries[index];
+                var segmentEnd = boundaries[index + 1];
+                var configuration = GetConfigurationAt(configurations, segmentStart);
+                if (configuration?.PaymentMethod != TechnicianPaymentMethods.Hourly)
+                    continue;
+
+                var minutes = WorkSessionDuration.GetElapsedMinutes(segmentStart, segmentEnd);
+                totalHourlyMinutes += minutes;
+                if (configuration.HourlyRate.HasValue)
+                {
+                    payableAmounts.Add((
+                        configuration.Currency,
+                        configuration.HourlyRate.Value * minutes / 60m));
+                }
+            }
+        }
+
+        var payable = payableAmounts
+            .GroupBy(item => item.Currency, StringComparer.OrdinalIgnoreCase)
             .OrderBy(group => group.Key)
             .Select(group => new InterpreterPayableTotalResponse(
                 group.Key,
-                group.Sum(item => item.RateAmount!.Value)))
+                decimal.Round(group.Sum(item => item.Amount), 2, MidpointRounding.AwayFromZero)))
             .ToArray();
         var withRate = items.Count(item => item.RateAmount.HasValue);
+        var currentConfiguration = configurations
+            .Where(item => item.EffectiveAt < toUtc.UtcDateTime)
+            .LastOrDefault();
 
         return new TechnicianWorkSummaryResponse(
             technicianUserId,
@@ -271,7 +449,45 @@ public sealed class TechnicianWorkSummaryService : ITechnicianWorkSummaryService
             withRate,
             items.Length - withRate,
             counts,
-            payable);
+            payable,
+            currentConfiguration?.PaymentMethod ?? TechnicianPaymentMethods.PerExam,
+            currentConfiguration?.HourlyRate,
+            currentConfiguration?.Currency,
+            WorkSessionDuration.RoundMinutes(totalHourlyMinutes));
+    }
+
+    private async Task<string> GetTenantCurrencyAsync(CancellationToken cancellationToken) =>
+        await _context.Tenants
+            .AsNoTracking()
+            .Where(tenant => tenant.Id == _tenant.TenantId)
+            .Select(tenant => tenant.Currency)
+            .FirstOrDefaultAsync(cancellationToken) ?? "ILS";
+
+    private static string GetPaymentMethodAt(
+        IReadOnlyList<TechnicianPayrollConfiguration> configurations,
+        DateTime instant) =>
+        GetConfigurationAt(configurations, instant)?.PaymentMethod ?? TechnicianPaymentMethods.PerExam;
+
+    private static TechnicianPayrollConfiguration? GetConfigurationAt(
+        IReadOnlyList<TechnicianPayrollConfiguration> configurations,
+        DateTime instant) =>
+        configurations.LastOrDefault(item => item.EffectiveAt <= instant);
+
+    private static bool TryNormalizePaymentMethod(string? paymentMethod, out string normalized)
+    {
+        if (string.Equals(paymentMethod?.Trim(), TechnicianPaymentMethods.PerExam, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = TechnicianPaymentMethods.PerExam;
+            return true;
+        }
+        if (string.Equals(paymentMethod?.Trim(), TechnicianPaymentMethods.Hourly, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = TechnicianPaymentMethods.Hourly;
+            return true;
+        }
+
+        normalized = string.Empty;
+        return false;
     }
 
     public static string? NormalizePayrollModality(string? originalModality) =>

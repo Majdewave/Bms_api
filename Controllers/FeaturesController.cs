@@ -17,6 +17,7 @@ public class FeaturesController : ControllerBase
     private readonly IUserDepartmentFeatureAccessService _userDepartmentFeatureAccessService;
     private readonly IPmAccessService _pmAccessService;
     private readonly IMedicalImagingEntitlementService _medicalImagingEntitlementService;
+    private readonly IAttendanceEntitlementService _attendanceEntitlementService;
 
     public FeaturesController(
         AppDbContext context,
@@ -24,7 +25,8 @@ public class FeaturesController : ControllerBase
         ITenantContext tenantContext,
         IUserDepartmentFeatureAccessService userDepartmentFeatureAccessService,
         IPmAccessService pmAccessService,
-        IMedicalImagingEntitlementService medicalImagingEntitlementService)
+        IMedicalImagingEntitlementService medicalImagingEntitlementService,
+        IAttendanceEntitlementService attendanceEntitlementService)
     {
         _context = context;
         _featureService = featureService;
@@ -32,6 +34,7 @@ public class FeaturesController : ControllerBase
         _userDepartmentFeatureAccessService = userDepartmentFeatureAccessService;
         _pmAccessService = pmAccessService;
         _medicalImagingEntitlementService = medicalImagingEntitlementService;
+        _attendanceEntitlementService = attendanceEntitlementService;
     }
 
     // Read-only PM flag check for Phase 2 frontend routing. Deliberately separate from
@@ -54,6 +57,7 @@ public class FeaturesController : ControllerBase
 
         var features = await _featureService.GetAsync();
         var medicalImagingEntitled = await _medicalImagingEntitlementService.IsEntitledAsync(_tenantContext.TenantId);
+        var attendanceEntitled = await _attendanceEntitlementService.IsEntitledAsync(_tenantContext.TenantId);
         var dto = new UpdateTenantFeaturesRequest(
             features.ReportsEnabled,
             features.InvoicesEnabled,
@@ -66,7 +70,8 @@ public class FeaturesController : ControllerBase
             features.QueueDisplayEnabled,
             features.WhatsAppEnabled,
             features.NotDocumentedEnabled,
-            medicalImagingEntitled && features.MedicalImagingEnabled
+            medicalImagingEntitled && features.MedicalImagingEnabled,
+            attendanceEntitled && features.AttendanceEnabled
         );
         return Ok(dto);
     }
@@ -78,6 +83,17 @@ public class FeaturesController : ControllerBase
             return Unauthorized("Tenant not resolved");
 
         var entitled = await _medicalImagingEntitlementService
+            .IsEntitledAsync(_tenantContext.TenantId, cancellationToken);
+        return Ok(new { entitled });
+    }
+
+    [HttpGet("attendance-entitlement")]
+    public async Task<IActionResult> GetAttendanceEntitlement(CancellationToken cancellationToken)
+    {
+        if (_tenantContext.TenantId == Guid.Empty)
+            return Unauthorized("Tenant not resolved");
+
+        var entitled = await _attendanceEntitlementService
             .IsEntitledAsync(_tenantContext.TenantId, cancellationToken);
         return Ok(new { entitled });
     }
@@ -101,7 +117,8 @@ public class FeaturesController : ControllerBase
             features.QueueDisplayEnabled,
             features.WhatsAppEnabled,
             features.NotDocumentedEnabled,
-            features.MedicalImagingEnabled));
+            features.MedicalImagingEnabled,
+            features.AttendanceEnabled));
     }
 
     [HttpGet("effective")]
@@ -147,6 +164,11 @@ public class FeaturesController : ControllerBase
         features.NotDocumentedEnabled = request.NotDocumentedEnabled;
         if (await _medicalImagingEntitlementService.IsEntitledAsync(_tenantContext.TenantId))
             features.MedicalImagingEnabled = request.MedicalImagingEnabled;
+        if (request.AttendanceEnabled.HasValue &&
+            await _attendanceEntitlementService.IsEntitledAsync(_tenantContext.TenantId))
+        {
+            features.AttendanceEnabled = request.AttendanceEnabled.Value;
+        }
 
         await _context.SaveChangesAsync();
 

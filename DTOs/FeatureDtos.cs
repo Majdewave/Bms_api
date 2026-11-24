@@ -12,7 +12,8 @@ public record UpdateTenantFeaturesRequest(
     bool QueueDisplayEnabled,
     bool WhatsAppEnabled,
     bool NotDocumentedEnabled,
-    bool MedicalImagingEnabled
+    bool MedicalImagingEnabled,
+    bool? AttendanceEnabled = null
 );
 
 public record EffectiveDepartmentFeaturesResponse(
@@ -25,5 +26,6 @@ public record EffectiveDepartmentFeaturesResponse(
     bool TeamChatEnabled,
     bool WhatsAppEnabled,
     bool NotDocumentedEnabled,
-    bool MedicalImagingEnabled
+    bool MedicalImagingEnabled,
+    bool AttendanceEnabled
 );

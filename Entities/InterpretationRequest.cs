@@ -33,6 +33,8 @@ public class InterpretationRequest : ITenantEntity
 
     public DateTime? StartedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
+    public DateTime? SentToClientAt { get; set; }
+    public Guid? SentToClientByUserId { get; set; }
 
     [Required]
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

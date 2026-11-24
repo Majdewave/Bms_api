@@ -484,8 +484,8 @@ internal sealed class NoOpEmailService : IEmailService
     public Task SendInviteEmailAsync(string email, string inviteLink) => Task.CompletedTask;
     public Task SendPasswordResetEmailAsync(string email, string resetLink) => Task.CompletedTask;
     public Task SendEmailAsync(string email, string subject, string body) => Task.CompletedTask;
-    public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId) => Task.CompletedTask;
-    public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId) => Task.CompletedTask;
+    public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en") => Task.CompletedTask;
+    public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en") => Task.CompletedTask;
 }
 
 internal sealed class NoOpAuthService : IAuthService

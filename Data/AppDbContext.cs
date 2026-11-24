@@ -85,6 +85,8 @@ public class AppDbContext : DbContext
     public DbSet<InterpreterWorkItem> InterpreterWorkItems => Set<InterpreterWorkItem>();
     public DbSet<TechnicianRate> TechnicianRates => Set<TechnicianRate>();
     public DbSet<TechnicianWorkItem> TechnicianWorkItems => Set<TechnicianWorkItem>();
+    public DbSet<TechnicianPayrollConfiguration> TechnicianPayrollConfigurations => Set<TechnicianPayrollConfiguration>();
+    public DbSet<StaffPayrollConfiguration> StaffPayrollConfigurations => Set<StaffPayrollConfiguration>();
 
     // PM (Project Management) foundation - Phase 1A.
     public DbSet<Project> Projects => Set<Project>();
@@ -226,6 +228,9 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<StaffWorkSession>()
             .HasQueryFilter(session => _tenantContext.TenantId == Guid.Empty || session.TenantId == _tenantContext.TenantId);
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .HasQueryFilter(configuration => _tenantContext.TenantId == Guid.Empty || configuration.TenantId == _tenantContext.TenantId);
 
         modelBuilder.Entity<InterpreterRate>()
             .HasQueryFilter(rate => _tenantContext.TenantId == Guid.Empty || rate.TenantId == _tenantContext.TenantId);
@@ -400,6 +405,72 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<TechnicianWorkItem>()
             .HasIndex(item => new { item.TenantId, item.TechnicianUserId, item.PerformedAt });
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .Property(configuration => configuration.PaymentMethod)
+            .HasMaxLength(16);
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .Property(configuration => configuration.Currency)
+            .HasMaxLength(3);
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .HasOne<Tenant>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.TenantId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .HasOne<User>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.TechnicianUserId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .HasOne<User>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.CreatedByUserId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<TechnicianPayrollConfiguration>()
+            .HasIndex(configuration => new
+            {
+                configuration.TenantId,
+                configuration.TechnicianUserId,
+                configuration.EffectiveAt
+            })
+            .IsUnique();
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .Property(configuration => configuration.Currency)
+            .HasMaxLength(3);
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .HasOne<Tenant>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.TenantId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .HasOne<User>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.StaffUserId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .HasOne<User>()
+            .WithMany()
+            .HasForeignKey(configuration => configuration.CreatedByUserId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<StaffPayrollConfiguration>()
+            .HasIndex(configuration => new
+            {
+                configuration.TenantId,
+                configuration.StaffUserId,
+                configuration.EffectiveAt
+            })
+            .IsUnique();
 
         modelBuilder.Entity<ImagingAnnotation>()
             .HasOne(a => a.ImagingInstance)
@@ -691,6 +762,12 @@ public class AppDbContext : DbContext
             .WithMany()
             .HasForeignKey(document => document.DeletedByUserId)
             .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<InterpretationRequest>()
+            .HasOne<User>()
+            .WithMany()
+            .HasForeignKey(request => request.SentToClientByUserId)
+            .OnDelete(DeleteBehavior.SetNull);
 
         var clientIdNumberIndexFilter = Database.IsSqlite()
             ? "\"IdNumber\" IS NOT NULL AND trim(\"IdNumber\") <> ''"

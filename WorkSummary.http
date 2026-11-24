@@ -1,20 +1,30 @@
 @baseUrl = https://localhost:5001
 @staffUserId = 00000000-0000-0000-0000-000000000001
+@technicianUserId = 00000000-0000-0000-0000-000000000005
 @interpreterUserId = 00000000-0000-0000-0000-000000000002
 @sessionId = 00000000-0000-0000-0000-000000000003
 @rateId = 00000000-0000-0000-0000-000000000004
 
-### Get current staff attendance
-GET {{baseUrl}}/api/work-summary/attendance/current
+### Get general attendance roster (eligible Staff only; completed minutes use the current business-local day)
+GET {{baseUrl}}/api/work-summary/attendance/staff?fromUtc=2026-01-15T00:00:00Z&toUtc=2026-01-16T00:00:00Z
 
-### Clock in the authenticated staff user
-POST {{baseUrl}}/api/work-summary/attendance/clock-in
+### Start work for a staff member (manager)
+POST {{baseUrl}}/api/work-summary/attendance/staff/{{staffUserId}}/start
 
-### Clock out the authenticated staff user
-POST {{baseUrl}}/api/work-summary/attendance/clock-out
+### End work for a staff member (manager)
+POST {{baseUrl}}/api/work-summary/attendance/staff/{{staffUserId}}/end
 
-### Correct a staff session (manager)
-PUT {{baseUrl}}/api/work-summary/staff/{{staffUserId}}/sessions/{{sessionId}}
+### Get technician attendance roster (Medical Imaging; manager)
+GET {{baseUrl}}/api/work-summary/attendance/technicians?fromUtc=2026-01-15T00:00:00Z&toUtc=2026-01-16T00:00:00Z
+
+### Start work for a technician (manager)
+POST {{baseUrl}}/api/work-summary/technicians/{{technicianUserId}}/attendance/start
+
+### End work for a technician (manager)
+POST {{baseUrl}}/api/work-summary/technicians/{{technicianUserId}}/attendance/end
+
+### Correct a staff or technician session (manager)
+PUT {{baseUrl}}/api/work-summary/users/{{staffUserId}}/sessions/{{sessionId}}
 Content-Type: application/json
 
 {
@@ -25,6 +35,41 @@ Content-Type: application/json
 
 ### Get staff hours in a UTC range (manager)
 GET {{baseUrl}}/api/work-summary/staff/{{staffUserId}}/hours?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-02-01T00:00:00Z
+
+### Get regular Staff hourly payroll settings (Attendance; manager)
+GET {{baseUrl}}/api/work-summary/staff/{{staffUserId}}/payroll-settings
+
+### Set or clear a regular Staff hourly rate (Attendance; manager)
+PUT {{baseUrl}}/api/work-summary/staff/{{staffUserId}}/payroll-settings
+Content-Type: application/json
+
+{
+  "hourlyRate": 42.50
+}
+
+### Get technician completed hours (Medical Imaging; manager)
+GET {{baseUrl}}/api/work-summary/users/{{technicianUserId}}/hours?fromUtc=2026-01-01T00:00:00Z&toUtc=2026-02-01T00:00:00Z
+
+### Get technician payroll method and hourly rate (Medical Imaging; manager)
+GET {{baseUrl}}/api/work-summary/technicians/{{technicianUserId}}/payroll-settings
+
+### Set technician hourly payroll (Medical Imaging; manager)
+PUT {{baseUrl}}/api/work-summary/technicians/{{technicianUserId}}/payroll-settings
+Content-Type: application/json
+
+{
+  "paymentMethod": "Hourly",
+  "hourlyRate": 55.00
+}
+
+### Set technician per-examination payroll (Medical Imaging; manager)
+PUT {{baseUrl}}/api/work-summary/technicians/{{technicianUserId}}/payroll-settings
+Content-Type: application/json
+
+{
+  "paymentMethod": "PerExam",
+  "hourlyRate": null
+}
 
 ### List current and historical interpreter rates (manager)
 GET {{baseUrl}}/api/work-summary/interpreter-rates

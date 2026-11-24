@@ -1538,6 +1538,12 @@ namespace Clienta.Api.Migrations
                     b.Property<Guid>("RequestedByUserId")
                         .HasColumnType("uuid");
 
+                    b.Property<DateTime?>("SentToClientAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("SentToClientByUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime?>("StartedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -1561,6 +1567,8 @@ namespace Clienta.Api.Migrations
                     b.HasIndex("ImagingStudyId");
 
                     b.HasIndex("RequestedByUserId");
+
+                    b.HasIndex("SentToClientByUserId");
 
                     b.HasIndex("TenantId", "Status", "RequestedAt");
 
@@ -2613,6 +2621,47 @@ namespace Clienta.Api.Migrations
                     b.ToTable("StaffDepartments");
                 });
 
+            modelBuilder.Entity("Clienta.Api.Entities.StaffPayrollConfiguration", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<DateTime>("EffectiveAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal?>("HourlyRate")
+                        .HasColumnType("numeric");
+
+                    b.Property<Guid>("StaffUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedByUserId");
+
+                    b.HasIndex("StaffUserId");
+
+                    b.HasIndex("TenantId", "StaffUserId", "EffectiveAt")
+                        .IsUnique();
+
+                    b.ToTable("StaffPayrollConfigurations");
+                });
+
             modelBuilder.Entity("Clienta.Api.Entities.StaffWorkSession", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2670,6 +2719,52 @@ namespace Clienta.Api.Migrations
                     b.HasIndex("TenantId", "UserId", "ClockInAt");
 
                     b.ToTable("StaffWorkSessions");
+                });
+
+            modelBuilder.Entity("Clienta.Api.Entities.TechnicianPayrollConfiguration", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)");
+
+                    b.Property<DateTime>("EffectiveAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal?>("HourlyRate")
+                        .HasColumnType("numeric");
+
+                    b.Property<string>("PaymentMethod")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("TechnicianUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedByUserId");
+
+                    b.HasIndex("TechnicianUserId");
+
+                    b.HasIndex("TenantId", "TechnicianUserId", "EffectiveAt")
+                        .IsUnique();
+
+                    b.ToTable("TechnicianPayrollConfigurations");
                 });
 
             modelBuilder.Entity("Clienta.Api.Entities.TechnicianRate", b =>
@@ -2945,6 +3040,9 @@ namespace Clienta.Api.Migrations
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
+
+                    b.Property<bool>("AttendanceEnabled")
+                        .HasColumnType("boolean");
 
                     b.Property<bool>("BeforeAfterPhotosEnabled")
                         .ValueGeneratedOnAdd()
@@ -4030,6 +4128,11 @@ namespace Clienta.Api.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("Clienta.Api.Entities.User", null)
+                        .WithMany()
+                        .HasForeignKey("SentToClientByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("Clienta.Api.Entities.Tenant", "Tenant")
                         .WithMany()
                         .HasForeignKey("TenantId")
@@ -4290,6 +4393,27 @@ namespace Clienta.Api.Migrations
                     b.Navigation("Tenant");
                 });
 
+            modelBuilder.Entity("Clienta.Api.Entities.StaffPayrollConfiguration", b =>
+                {
+                    b.HasOne("Clienta.Api.Entities.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Clienta.Api.Entities.User", null)
+                        .WithMany()
+                        .HasForeignKey("StaffUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Clienta.Api.Entities.Tenant", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Clienta.Api.Entities.StaffWorkSession", b =>
                 {
                     b.HasOne("Clienta.Api.Entities.User", null)
@@ -4317,6 +4441,27 @@ namespace Clienta.Api.Migrations
                     b.HasOne("Clienta.Api.Entities.User", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Clienta.Api.Entities.TechnicianPayrollConfiguration", b =>
+                {
+                    b.HasOne("Clienta.Api.Entities.User", null)
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Clienta.Api.Entities.User", null)
+                        .WithMany()
+                        .HasForeignKey("TechnicianUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Clienta.Api.Entities.Tenant", null)
+                        .WithMany()
+                        .HasForeignKey("TenantId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

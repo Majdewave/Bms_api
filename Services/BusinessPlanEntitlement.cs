@@ -30,4 +30,28 @@ public static class BusinessPlanEntitlement
             _ => false
         };
     }
+
+    public static bool HasActiveAttendanceEntitlement(
+        PlanType plan,
+        SubscriptionStatus subscriptionStatus,
+        DateTime? trialEndsAt,
+        DateTime? subscriptionEndsAt,
+        bool isSuspended,
+        DateTime utcNow)
+    {
+        if (isSuspended)
+            return false;
+
+        return plan switch
+        {
+            PlanType.Trial =>
+                subscriptionStatus == SubscriptionStatus.Trialing &&
+                trialEndsAt.HasValue &&
+                trialEndsAt.Value > utcNow,
+            PlanType.Pro or PlanType.Enterprise =>
+                subscriptionStatus == SubscriptionStatus.Active &&
+                (!subscriptionEndsAt.HasValue || subscriptionEndsAt.Value > utcNow),
+            _ => false
+        };
+    }
 }

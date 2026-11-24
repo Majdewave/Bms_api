@@ -1,0 +1,18 @@
+@baseUrl = https://localhost:5001
+@requestId = 00000000-0000-0000-0000-000000000006
+
+### Mark a completed interpretation result as manually sent (clinic staff)
+PATCH {{baseUrl}}/api/imaging/interpretation-requests/{{requestId}}/delivery-status
+Content-Type: application/json
+
+{
+  "isSent": true
+}
+
+### Correct a result that was marked sent by mistake
+PATCH {{baseUrl}}/api/imaging/interpretation-requests/{{requestId}}/delivery-status
+Content-Type: application/json
+
+{
+  "isSent": false
+}

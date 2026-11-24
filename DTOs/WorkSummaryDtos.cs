@@ -21,6 +21,17 @@ public sealed record StaffWorkSessionResponse(
     DateTimeOffset? LastCorrectedAt,
     string? CorrectionReason);
 
+/// <summary>Current attendance and completed hours for one eligible employee.</summary>
+public sealed record WorkAttendanceMemberResponse(
+    Guid UserId,
+    string FullName,
+    string Role,
+    bool IsWorking,
+    DateTimeOffset? WorkingSince,
+    Guid? OpenSessionId,
+    long TodayCompletedMinutes,
+    string? RoleLabel = null);
+
 /// <summary>Manager correction to the UTC start and optional end of a work session.</summary>
 public sealed record CorrectStaffWorkSessionRequest
 {
@@ -36,7 +47,7 @@ public sealed record CorrectStaffWorkSessionRequest
     public required string Reason { get; init; }
 }
 
-/// <summary>One completed session intersecting a requested UTC date range.</summary>
+/// <summary>One completed session intersecting a requested range, with its full elapsed duration.</summary>
 public sealed record StaffWorkSessionSummaryItemResponse(
     Guid SessionId,
     DateOnly SessionDate,
@@ -52,7 +63,24 @@ public sealed record StaffHoursSummaryResponse(
     IReadOnlyList<StaffWorkSessionSummaryItemResponse> Sessions,
     int CompletedSessions,
     int WorkingDays,
-    long TotalWorkedMinutes);
+    long TotalWorkedMinutes,
+    decimal? HourlyRate = null,
+    string? HourlyRateCurrency = null,
+    IReadOnlyList<InterpreterPayableTotalResponse>? PayableByCurrency = null);
+
+/// <summary>Optional regular Staff hourly rate effective from a UTC instant.</summary>
+public sealed record StaffPayrollConfigurationResponse(
+    Guid StaffUserId,
+    decimal? HourlyRate,
+    string Currency,
+    DateTimeOffset? EffectiveAt);
+
+/// <summary>Sets or clears the regular Staff hourly rate from the current UTC instant.</summary>
+public sealed record SetStaffPayrollConfigurationRequest
+{
+    [Range(typeof(decimal), "0", "79228162514264337593543950335")]
+    public decimal? HourlyRate { get; init; }
+}
 
 /// <summary>Request to set the current rate for one interpreter payroll modality.</summary>
 public sealed record SetInterpreterRateRequest
@@ -68,6 +96,26 @@ public sealed record SetTechnicianRateRequest
     /// <summary>Nonnegative per-examination rate in the tenant currency.</summary>
     [Range(typeof(decimal), "0", "79228162514264337593543950335")]
     public decimal Amount { get; init; }
+}
+
+/// <summary>Technician payment method and rate configuration effective from a UTC instant.</summary>
+public sealed record TechnicianPayrollConfigurationResponse(
+    Guid TechnicianUserId,
+    string PaymentMethod,
+    decimal? HourlyRate,
+    string Currency,
+    DateTimeOffset? EffectiveAt);
+
+/// <summary>Request to set the technician's current payroll method and optional hourly rate.</summary>
+public sealed record SetTechnicianPayrollConfigurationRequest
+{
+    /// <summary>Canonical method: PerExam or Hourly.</summary>
+    [Required]
+    public required string PaymentMethod { get; init; }
+
+    /// <summary>Hourly amount in tenant currency; null means not configured.</summary>
+    [Range(typeof(decimal), "0", "79228162514264337593543950335")]
+    public decimal? HourlyRate { get; init; }
 }
 
 /// <summary>Current or inactive historical interpreter rate configuration.</summary>
@@ -147,7 +195,11 @@ public sealed record TechnicianWorkSummaryResponse(
     int ExaminationsWithRate,
     int ExaminationsWithoutRate,
     IReadOnlyList<InterpreterModalityCountResponse> CountsByPayrollModality,
-    IReadOnlyList<InterpreterPayableTotalResponse> PayableByCurrency);
+    IReadOnlyList<InterpreterPayableTotalResponse> PayableByCurrency,
+    string PaymentMethod,
+    decimal? HourlyRate,
+    string? HourlyRateCurrency,
+    long CompletedWorkMinutes);
 
 /// <summary>Tenant-wide staff, interpreter, and technician totals for a selected UTC period.</summary>
 public sealed record WorkSummaryOverviewResponse(
@@ -181,4 +233,8 @@ public sealed record WorkSummaryOverviewMemberResponse(
     IReadOnlyList<InterpreterPayableTotalResponse> PayableByCurrency,
     int? TotalExaminations = null,
     int? ExaminationsWithRate = null,
-    int? ExaminationsWithoutRate = null);
+    int? ExaminationsWithoutRate = null,
+    string? RoleLabel = null,
+    string? PaymentMethod = null,
+    decimal? HourlyRate = null,
+    string? HourlyRateCurrency = null);

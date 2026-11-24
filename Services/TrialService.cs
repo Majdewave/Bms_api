@@ -66,7 +66,8 @@ public class TrialService
                         tenant.Name,
                         tenant.Subdomain,
                         Math.Max(0, (tenant.TrialEndsAt.Value - DateTime.UtcNow).Days),
-                        tenant.Id
+                        tenant.Id,
+                        tenant.PreferredLanguage
                     );
                     tenant.TrialReminderSent = true;
                 }
@@ -105,7 +106,8 @@ public class TrialService
                         user.Email,
                         tenant.Name,
                         tenant.Subdomain,
-                        tenant.Id
+                        tenant.Id,
+                        tenant.PreferredLanguage
                     );
 
                     tenant.TrialExpiredSent = true;

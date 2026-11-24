@@ -213,6 +213,126 @@ public sealed class StripeScheduledPlanChangeTests
         Assert.AreEqual(PlanType.Basic, fixture.Tenant.ScheduledPlan);
     }
 
+    [TestMethod]
+    public async Task InvoicePaymentFailed_SendsLocalizedNoticeOnceAndStartsExistingGracePeriod()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Business,
+            PlanType.Pro,
+            "price_business_pro_test",
+            ClinicBasicPrice);
+        fixture.Tenant.SubscriptionStatus = SubscriptionStatus.Active;
+        fixture.Tenant.PreferredLanguage = "he";
+        fixture.Db.Users.Add(new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Role = "Admin",
+            Email = "admin@example.test",
+            PasswordHash = "not-used"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var invoice = new { id = "in_payment_failed", @object = "invoice", customer = "cus_existing" };
+        await fixture.SendWebhookAsync("invoice.payment_failed", "evt_payment_failed", invoice);
+        var graceEndsAt = fixture.Tenant.PaymentGracePeriodEndsAt;
+
+        await fixture.SendWebhookAsync("invoice.payment_failed", "evt_payment_failed", invoice);
+        await fixture.SendWebhookAsync("invoice.payment_failed", "evt_payment_failed_retry_attempt", invoice);
+
+        Assert.AreEqual(SubscriptionStatus.GracePeriod, fixture.Tenant.SubscriptionStatus);
+        Assert.IsTrue(graceEndsAt > DateTime.UtcNow.AddDays(2));
+        Assert.AreEqual(graceEndsAt, fixture.Tenant.PaymentGracePeriodEndsAt);
+        Assert.AreEqual(1, fixture.EmailService.Sent.Count);
+        Assert.AreEqual("admin@example.test", fixture.EmailService.Sent[0].Email);
+        Assert.AreEqual("בעיה בחידוש המנוי שלך ל-Clienta", fixture.EmailService.Sent[0].Subject);
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "שלושה ימים");
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "/billing");
+    }
+
+    [TestMethod]
+    public async Task SubscriptionDeleted_SendsEffectiveCancellationNoticeOnceButScheduledCancellationDoesNot()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Business,
+            PlanType.Enterprise,
+            "price_business_pro_test",
+            ClinicBasicPrice);
+        fixture.Tenant.SubscriptionStatus = SubscriptionStatus.Active;
+        fixture.Tenant.PreferredLanguage = "ar";
+        fixture.Db.Users.Add(new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Role = "Admin",
+            Email = "admin@example.test",
+            PasswordHash = "not-used"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        await fixture.SendWebhookAsync(
+            "customer.subscription.updated",
+            "evt_cancel_scheduled",
+            SubscriptionWebhookObject("sub_existing", "price_business_pro_test", cancelAtPeriodEnd: true));
+
+        Assert.AreEqual(SubscriptionStatus.Active, fixture.Tenant.SubscriptionStatus);
+        Assert.AreEqual(0, fixture.EmailService.Sent.Count);
+
+        var endedAt = DateTime.UtcNow.AddMinutes(-1);
+        var endedSubscription = SubscriptionWebhookObject(
+            "sub_existing",
+            "price_business_pro_test",
+            status: "canceled",
+            endedAtUtc: endedAt);
+        await fixture.SendWebhookAsync("customer.subscription.updated", "evt_cancel_effective", endedSubscription);
+        await fixture.SendWebhookAsync("customer.subscription.updated", "evt_cancel_effective", endedSubscription);
+        await fixture.SendWebhookAsync("customer.subscription.deleted", "evt_cancel_deleted", endedSubscription);
+
+        Assert.AreEqual(PlanType.Trial, fixture.Tenant.Plan);
+        Assert.AreEqual(SubscriptionStatus.Canceled, fixture.Tenant.SubscriptionStatus);
+        Assert.IsTrue(fixture.Tenant.IsSuspended);
+        Assert.AreEqual(1, fixture.EmailService.Sent.Count);
+        Assert.AreEqual("انتهى اشتراكك في Clienta", fixture.EmailService.Sent[0].Subject);
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "Enterprise");
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "UTC");
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "/billing");
+    }
+
+    [TestMethod]
+    public async Task SubscriptionDeletedEventSendsTheEffectiveCancellationNotice()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Business,
+            PlanType.Pro,
+            "price_business_pro_test",
+            ClinicBasicPrice);
+        fixture.Tenant.SubscriptionStatus = SubscriptionStatus.Active;
+        fixture.Tenant.PreferredLanguage = "en";
+        fixture.Db.Users.Add(new User
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            Role = "Admin",
+            Email = "admin@example.test",
+            PasswordHash = "not-used"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        await fixture.SendWebhookAsync(
+            "customer.subscription.deleted",
+            "evt_subscription_deleted",
+            SubscriptionWebhookObject(
+                "sub_existing",
+                "price_business_pro_test",
+                status: "canceled",
+                endedAtUtc: DateTime.UtcNow.AddMinutes(-1)));
+
+        Assert.AreEqual(1, fixture.EmailService.Sent.Count);
+        Assert.AreEqual("Your Clienta subscription has ended", fixture.EmailService.Sent[0].Subject);
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "Pro");
+        StringAssert.Contains(fixture.EmailService.Sent[0].HtmlBody, "Account access is currently suspended");
+    }
+
     private static Subscription CreateSubscription(string id, string priceId, DateTime currentPeriodEnd) => new()
     {
         Id = id,
@@ -252,7 +372,12 @@ public sealed class StripeScheduledPlanChangeTests
         }
     };
 
-    private static object SubscriptionWebhookObject(string subscriptionId, string activePriceId)
+    private static object SubscriptionWebhookObject(
+        string subscriptionId,
+        string activePriceId,
+        bool cancelAtPeriodEnd = false,
+        string status = "active",
+        DateTime? endedAtUtc = null)
     {
         var currentPeriodEnd = DateTimeOffset.UtcNow.AddDays(20).ToUnixTimeSeconds();
         return new
@@ -260,7 +385,11 @@ public sealed class StripeScheduledPlanChangeTests
             id = subscriptionId,
             @object = "subscription",
             customer = "cus_test",
-            status = "active",
+            status,
+            cancel_at_period_end = cancelAtPeriodEnd,
+            ended_at = endedAtUtc.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(endedAtUtc.Value, DateTimeKind.Utc)).ToUnixTimeSeconds()
+                : (long?)null,
             items = new
             {
                 @object = "list",
@@ -291,12 +420,14 @@ public sealed class StripeScheduledPlanChangeTests
             Db = db;
             Tenant = tenant;
             Gateway = gateway;
-            Service = new StripeService(db, configuration, new NoOpEmailService(), gateway);
+            EmailService = new CapturingEmailService();
+            Service = new StripeService(db, configuration, EmailService, gateway);
         }
 
         public AppDbContext Db { get; }
         public Tenant Tenant { get; }
         public FakeStripeSubscriptionGateway Gateway { get; }
+        public CapturingEmailService EmailService { get; }
         public StripeService Service { get; }
 
         public static async Task<Fixture> CreateAsync(
@@ -433,12 +564,20 @@ public sealed class StripeScheduledPlanChangeTests
         }
     }
 
-    private sealed class NoOpEmailService : IEmailService
+    private sealed class CapturingEmailService : IEmailService
     {
+        public List<CapturedEmail> Sent { get; } = new();
+
         public Task SendInviteEmailAsync(string email, string inviteLink) => Task.CompletedTask;
         public Task SendPasswordResetEmailAsync(string email, string resetLink) => Task.CompletedTask;
-        public Task SendEmailAsync(string email, string subject, string body) => Task.CompletedTask;
-        public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId) => Task.CompletedTask;
-        public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId) => Task.CompletedTask;
+        public Task SendEmailAsync(string email, string subject, string body)
+        {
+            Sent.Add(new CapturedEmail(email, subject, body));
+            return Task.CompletedTask;
+        }
+        public Task SendTrialReminderAsync(string email, string companyName, string subdomain, int daysLeft, Guid tenantId, string language = "en") => Task.CompletedTask;
+        public Task SendTrialExpiredAsync(string email, string companyName, string subdomain, Guid tenantId, string language = "en") => Task.CompletedTask;
     }
+
+    private sealed record CapturedEmail(string Email, string Subject, string HtmlBody);
 }
