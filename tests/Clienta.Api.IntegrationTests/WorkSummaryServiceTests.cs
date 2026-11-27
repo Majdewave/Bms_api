@@ -1335,6 +1335,7 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
                 Id = Guid.NewGuid(),
                 TenantId = fixture.Tenant.Id,
                 UserId = fixture.Interpreter.Id,
+                Role = "Interpreter",
             });
         context.TenantFeatures.Add(new TenantFeatures
         {

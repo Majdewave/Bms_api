@@ -27,8 +27,8 @@ public class PlatformBusinessLifecycleTests
         await using var app = fixture.CreateAppContext();
         await using var master = fixture.CreateMasterContext();
         var tenantApprovalService = fixture.CreateTenantApprovalService(app, master);
-        var controller = fixture.CreateAuthController(app, tenantApprovalService);
         var validator = new TenantAccessValidator(master);
+        var controller = fixture.CreateAuthController(app, tenantApprovalService, validator);
 
         var loginBefore = await PlatformLifecycleTestFixture.InvokeLoginAsync(controller, fixture.OwnerEmail, fixture.TenantPassword);
         Assert.IsInstanceOfType<OkObjectResult>(loginBefore);
@@ -243,7 +243,10 @@ internal sealed class PlatformLifecycleTestFixture : IAsyncDisposable
         return new MasterDbContext(options);
     }
 
-    public AuthController CreateAuthController(AppDbContext appDb, ITenantApprovalService tenantApprovalService)
+    public AuthController CreateAuthController(
+        AppDbContext appDb,
+        ITenantApprovalService tenantApprovalService,
+        ITenantAccessValidator tenantAccessValidator)
     {
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -267,6 +270,7 @@ internal sealed class PlatformLifecycleTestFixture : IAsyncDisposable
             new NoOpEmailService(),
             new OnboardingLocalizationService(config),
             tenantApprovalService,
+            tenantAccessValidator,
             config);
     }
 
@@ -375,6 +379,14 @@ internal sealed class PlatformLifecycleTestFixture : IAsyncDisposable
         OwnerEmail = users[0].Email;
         TrialOwnerEmail = users[1].Email;
         PendingOwnerEmail = users[2].Email;
+        app.BusinessUsers.AddRange(users.Select(user => new BusinessUser
+        {
+            Id = Guid.NewGuid(),
+            TenantId = user.TenantId,
+            UserId = user.Id,
+            Role = user.Role,
+            RoleLabel = user.Role
+        }));
         await app.SaveChangesAsync();
     }
 

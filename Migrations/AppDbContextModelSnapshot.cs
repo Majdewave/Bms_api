@@ -231,8 +231,24 @@ namespace Clienta.Api.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("RoleLabel")
+                        .HasColumnType("text");
+
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid>("UserId")
                         .HasColumnType("uuid");
@@ -241,9 +257,32 @@ namespace Clienta.Api.Migrations
 
                     b.HasIndex("TenantId");
 
-                    b.HasIndex("UserId");
+                    b.HasIndex("UserId", "TenantId")
+                        .IsUnique();
 
                     b.ToTable("BusinessUsers");
+                });
+
+            modelBuilder.Entity("Clienta.Api.Entities.BusinessUserPermission", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BusinessUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PermissionId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PermissionId");
+
+                    b.HasIndex("BusinessUserId", "PermissionId")
+                        .IsUnique();
+
+                    b.ToTable("BusinessUserPermissions");
                 });
 
             modelBuilder.Entity("Clienta.Api.Entities.Client", b =>
@@ -3189,6 +3228,9 @@ namespace Clienta.Api.Migrations
                     b.Property<string>("LicenseNumber")
                         .HasColumnType("text");
 
+                    b.Property<string>("NormalizedEmail")
+                        .HasColumnType("text");
+
                     b.Property<string>("PasswordHash")
                         .IsRequired()
                         .HasColumnType("text");
@@ -3213,6 +3255,10 @@ namespace Clienta.Api.Migrations
                         .HasColumnType("boolean");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("NormalizedEmail")
+                        .IsUnique()
+                        .HasFilter("\"NormalizedEmail\" IS NOT NULL");
 
                     b.HasIndex("TenantId");
 
@@ -3667,6 +3713,25 @@ namespace Clienta.Api.Migrations
                     b.Navigation("Tenant");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("Clienta.Api.Entities.BusinessUserPermission", b =>
+                {
+                    b.HasOne("Clienta.Api.Entities.BusinessUser", "BusinessUser")
+                        .WithMany("Permissions")
+                        .HasForeignKey("BusinessUserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Clienta.Api.Entities.Permission", "Permission")
+                        .WithMany()
+                        .HasForeignKey("PermissionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("BusinessUser");
+
+                    b.Navigation("Permission");
                 });
 
             modelBuilder.Entity("Clienta.Api.Entities.Client", b =>
@@ -4576,6 +4641,8 @@ namespace Clienta.Api.Migrations
 
             modelBuilder.Entity("Clienta.Api.Entities.BusinessUser", b =>
                 {
+                    b.Navigation("Permissions");
+
                     b.Navigation("StaffDepartments");
                 });
 

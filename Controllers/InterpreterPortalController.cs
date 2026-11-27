@@ -50,12 +50,7 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
-        var user = await _context.Users
-            .AsNoTracking()
-            .FirstOrDefaultAsync(candidate =>
-                candidate.Id == userId &&
-                candidate.TenantId == _tenant.TenantId,
-                cancellationToken);
+        var user = await FindCurrentInterpreterUserAsync(userId, track: false, cancellationToken);
 
         return user == null ? NotFound() : Ok(ToProfileDto(user));
     }
@@ -68,17 +63,12 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
-        if (string.IsNullOrWhiteSpace(request.FullName))
-            return BadRequest("Full name is required.");
-
-        var user = await _context.Users
-            .FirstOrDefaultAsync(candidate =>
-                candidate.Id == userId &&
-                candidate.TenantId == _tenant.TenantId,
-                cancellationToken);
-
+        var user = await FindCurrentInterpreterUserAsync(userId, track: true, cancellationToken);
         if (user == null)
             return NotFound();
+
+        if (string.IsNullOrWhiteSpace(request.FullName))
+            return BadRequest("Full name is required.");
 
         user.FullName = request.FullName.Trim();
         user.Phone = string.IsNullOrWhiteSpace(request.Phone) ? null : request.Phone.Trim();
@@ -96,6 +86,10 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
+        var user = await FindCurrentInterpreterUserAsync(userId, track: true, cancellationToken);
+        if (user == null)
+            return NotFound();
+
         const long maxFileSize = 2 * 1024 * 1024;
         if (file == null || file.Length == 0)
             return BadRequest("No stamp file was provided.");
@@ -111,14 +105,6 @@ public class InterpreterPortalController : ControllerBase
         if (!await HasValidImageSignatureAsync(stream, extension, cancellationToken))
             return BadRequest("Stamp file content does not match its image type.");
         stream.Position = 0;
-
-        var user = await _context.Users
-            .FirstOrDefaultAsync(candidate =>
-                candidate.Id == userId &&
-                candidate.TenantId == _tenant.TenantId,
-                cancellationToken);
-        if (user == null)
-            return NotFound();
 
         var oldStampUrl = user.StampUrl;
         var oldUseStamp = user.UseStamp;
@@ -153,9 +139,7 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
-        var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(candidate =>
-            candidate.Id == userId && candidate.TenantId == _tenant.TenantId,
-            cancellationToken);
+        var user = await FindCurrentInterpreterUserAsync(userId, track: false, cancellationToken);
         if (user == null || string.IsNullOrWhiteSpace(user.StampUrl) || !Uri.TryCreate(user.StampUrl, UriKind.Absolute, out var uri))
             return NotFound();
 
@@ -169,9 +153,7 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
-        var user = await _context.Users.FirstOrDefaultAsync(candidate =>
-            candidate.Id == userId && candidate.TenantId == _tenant.TenantId,
-            cancellationToken);
+        var user = await FindCurrentInterpreterUserAsync(userId, track: true, cancellationToken);
         if (user == null)
             return NotFound();
 
@@ -777,8 +759,7 @@ public class InterpreterPortalController : ControllerBase
 
         var now = DateTime.UtcNow;
         interpretationRequest.CompletedAt ??= now;
-        var interpreter = await _context.Users
-            .FirstOrDefaultAsync(user => user.Id == userId && user.TenantId == _tenant.TenantId, cancellationToken);
+        var interpreter = await FindCurrentInterpreterUserAsync(userId, track: false, cancellationToken);
         var tenant = await _context.Tenants
             .Include(currentTenant => currentTenant.OwnerUser)
             .FirstOrDefaultAsync(currentTenant => currentTenant.Id == _tenant.TenantId, cancellationToken);
@@ -1241,6 +1222,29 @@ public class InterpreterPortalController : ControllerBase
 
         userId = _tenant.UserId.Value;
         return true;
+    }
+
+    private async Task<User?> FindCurrentInterpreterUserAsync(
+        Guid userId,
+        bool track,
+        CancellationToken cancellationToken)
+    {
+        var hasActiveInterpreterMembership = await _context.BusinessUsers
+            .IgnoreQueryFilters()
+            .AnyAsync(membership =>
+                membership.UserId == userId &&
+                membership.TenantId == _tenant.TenantId &&
+                membership.IsActive &&
+                membership.Role == "Interpreter",
+                cancellationToken);
+        if (!hasActiveInterpreterMembership)
+            return null;
+
+        var users = _context.Users.IgnoreQueryFilters();
+        if (!track)
+            users = users.AsNoTracking();
+
+        return await users.FirstOrDefaultAsync(user => user.Id == userId, cancellationToken);
     }
 }
 

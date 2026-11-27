@@ -149,7 +149,13 @@ public class AuthSeedService
             };
 
             _db.Users.Add(admin);
-            _db.BusinessUsers.Add(new BusinessUser { TenantId = tenant.Id, UserId = admin.Id });
+            _db.BusinessUsers.Add(new BusinessUser
+            {
+                TenantId = tenant.Id,
+                UserId = admin.Id,
+                Role = admin.Role,
+                RoleLabel = admin.Role
+            });
             await _db.SaveChangesAsync();
         }
 
@@ -169,7 +175,13 @@ public class AuthSeedService
             };
 
             _db.Users.Add(staff);
-            _db.BusinessUsers.Add(new BusinessUser { TenantId = tenant.Id, UserId = staff.Id });
+            _db.BusinessUsers.Add(new BusinessUser
+            {
+                TenantId = tenant.Id,
+                UserId = staff.Id,
+                Role = staff.Role,
+                RoleLabel = staff.Role
+            });
             await _db.SaveChangesAsync();
         }
     }

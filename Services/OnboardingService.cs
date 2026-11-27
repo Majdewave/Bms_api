@@ -135,7 +135,9 @@ public class OnboardingService : IOnboardingService
             {
                 Id = Guid.NewGuid(),
                 TenantId = tenant.Id,
-                UserId = adminUser.Id
+                UserId = adminUser.Id,
+                Role = adminUser.Role,
+                RoleLabel = adminUser.Role
             };
 
             _db.BusinessUsers.Add(businessUser);

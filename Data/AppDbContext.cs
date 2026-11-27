@@ -28,6 +28,7 @@ public class AppDbContext : DbContext
 }
 
     public DbSet<User> Users => Set<User>();
+    public DbSet<BusinessUserPermission> BusinessUserPermissions => Set<BusinessUserPermission>();
     public DbSet<PlatformUser> PlatformUsers => Set<PlatformUser>();
     public DbSet<PlatformSettings> PlatformSettings => Set<PlatformSettings>();
     public DbSet<CommercialPlanConfiguration> CommercialPlanConfigurations => Set<CommercialPlanConfiguration>();
@@ -151,6 +152,26 @@ public class AppDbContext : DbContext
             .HasOne(p => p.User)
             .WithMany(u => u.Permissions)
             .HasForeignKey(p => p.UserId);
+
+        modelBuilder.Entity<BusinessUser>()
+            .HasIndex(businessUser => new { businessUser.UserId, businessUser.TenantId })
+            .IsUnique();
+
+        modelBuilder.Entity<BusinessUserPermission>()
+            .HasOne(permission => permission.BusinessUser)
+            .WithMany(businessUser => businessUser.Permissions)
+            .HasForeignKey(permission => permission.BusinessUserId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<BusinessUserPermission>()
+            .HasOne(permission => permission.Permission)
+            .WithMany()
+            .HasForeignKey(permission => permission.PermissionId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<BusinessUserPermission>()
+            .HasIndex(permission => new { permission.BusinessUserId, permission.PermissionId })
+            .IsUnique();
 
         modelBuilder.Entity<PlatformUser>()
             .Property(pu => pu.Role)
@@ -1434,6 +1455,11 @@ public class AppDbContext : DbContext
         modelBuilder.Entity<User>()
             .HasIndex(u => new { u.Email, u.TenantId })
             .IsUnique();
+
+        modelBuilder.Entity<User>()
+            .HasIndex(u => u.NormalizedEmail)
+            .IsUnique()
+            .HasFilter("\"NormalizedEmail\" IS NOT NULL");
     }
 
     public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
@@ -1441,12 +1467,14 @@ public class AppDbContext : DbContext
 
     public override int SaveChanges()
     {
+        NormalizeUserEmails();
         ValidateExternalAccountingPaymentLinks();
         return base.SaveChanges();
     }
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
+        NormalizeUserEmails();
         ValidateExternalAccountingPaymentLinks();
         return base.SaveChanges(acceptAllChangesOnSuccess);
     }
@@ -1458,6 +1486,7 @@ public class AppDbContext : DbContext
 
     private async Task<int> SaveChangesAsyncWithPaymentLinkValidationAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken)
     {
+        await NormalizeUserEmailsAsync(cancellationToken);
         ApplyTenantId();
         SynchronizeDerivedAppointmentDate();
         await ValidateExternalAccountingPaymentLinksAsync(cancellationToken);
@@ -1505,6 +1534,77 @@ public class AppDbContext : DbContext
         var result = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
         return result;
     }
+
+    private void NormalizeUserEmails()
+    {
+        var emailsBeingSaved = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in ChangeTracker.Entries<User>())
+        {
+            if (entry.State != EntityState.Added &&
+                (entry.State != EntityState.Modified || !entry.Property(user => user.Email).IsModified))
+            {
+                continue;
+            }
+
+            var email = entry.Entity.Email.Trim();
+            var normalizedEmail = email.Length == 0 ? null : email.ToUpperInvariant();
+            if (normalizedEmail == null)
+            {
+                entry.Entity.NormalizedEmail = null;
+                continue;
+            }
+
+            if (!emailsBeingSaved.Add(normalizedEmail) || UserEmailExists(normalizedEmail, entry.Entity.Id))
+                throw new InvalidOperationException("A user with this normalized email already exists.");
+
+            entry.Entity.NormalizedEmail = normalizedEmail;
+        }
+    }
+
+    private async Task NormalizeUserEmailsAsync(CancellationToken cancellationToken)
+    {
+        var emailsBeingSaved = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in ChangeTracker.Entries<User>())
+        {
+            if (entry.State != EntityState.Added &&
+                (entry.State != EntityState.Modified || !entry.Property(user => user.Email).IsModified))
+            {
+                continue;
+            }
+
+            var email = entry.Entity.Email.Trim();
+            var normalizedEmail = email.Length == 0 ? null : email.ToUpperInvariant();
+            if (normalizedEmail == null)
+            {
+                entry.Entity.NormalizedEmail = null;
+                continue;
+            }
+
+            if (!emailsBeingSaved.Add(normalizedEmail) ||
+                await UserEmailExistsAsync(normalizedEmail, entry.Entity.Id, cancellationToken))
+            {
+                throw new InvalidOperationException("A user with this normalized email already exists.");
+            }
+
+            entry.Entity.NormalizedEmail = normalizedEmail;
+        }
+    }
+
+    private bool UserEmailExists(string normalizedEmail, Guid excludedUserId) =>
+        Users.IgnoreQueryFilters().Any(user =>
+            user.Id != excludedUserId &&
+            (user.NormalizedEmail == normalizedEmail ||
+             user.Email.Trim().ToUpper() == normalizedEmail));
+
+    private Task<bool> UserEmailExistsAsync(
+        string normalizedEmail,
+        Guid excludedUserId,
+        CancellationToken cancellationToken) =>
+        Users.IgnoreQueryFilters().AnyAsync(user =>
+            user.Id != excludedUserId &&
+            (user.NormalizedEmail == normalizedEmail ||
+             user.Email.Trim().ToUpper() == normalizedEmail),
+            cancellationToken);
 
     private void ValidateExternalAccountingPaymentLinks()
     {

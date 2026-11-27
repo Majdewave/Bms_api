@@ -23,6 +23,7 @@ public class AuthController : ControllerBase
     private readonly IEmailService _emailService;
     private readonly IOnboardingLocalizationService _onboardingLocalization;
     private readonly ITenantApprovalService _tenantApprovalService;
+    private readonly ITenantAccessValidator _tenantAccessValidator;
     private readonly IConfiguration _configuration;
 
     public AuthController(
@@ -34,6 +35,7 @@ public class AuthController : ControllerBase
         IEmailService emailService,
         IOnboardingLocalizationService onboardingLocalization,
         ITenantApprovalService tenantApprovalService,
+        ITenantAccessValidator tenantAccessValidator,
         IConfiguration configuration)
     {
         _context = context;
@@ -44,6 +46,7 @@ public class AuthController : ControllerBase
         _emailService = emailService;
         _onboardingLocalization = onboardingLocalization;
         _tenantApprovalService = tenantApprovalService;
+        _tenantAccessValidator = tenantAccessValidator;
         _configuration = configuration;
     }
 
@@ -242,6 +245,14 @@ public class AuthController : ControllerBase
             };
 
             _context.Users.Add(user);
+            _context.BusinessUsers.Add(new BusinessUser
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant.Id,
+                UserId = user.Id,
+                Role = user.Role,
+                RoleLabel = user.Role
+            });
             await _context.SaveChangesAsync();
 
 
@@ -309,39 +320,164 @@ public class AuthController : ControllerBase
     }
 
 
+    [AllowAnonymous]
     [HttpPost("login")]
     public async Task<IActionResult> Login(LoginRequest request)
     {
-        var normalizedEmail = request.Email.Trim().ToLower();
+        if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrWhiteSpace(request.Password))
+            return InvalidCredentials();
+
+        var normalizedEmail = request.Email.Trim().ToUpperInvariant();
+        var matchingUsers = await _context.Users
+            .IgnoreQueryFilters()
+            .Where(user =>
+                user.NormalizedEmail == normalizedEmail ||
+                (user.NormalizedEmail == null && user.Email.Trim().ToUpper() == normalizedEmail))
+            .Take(2)
+            .ToListAsync();
+
+        if (matchingUsers.Count != 1)
+            return InvalidCredentials();
+
+        var user = matchingUsers[0];
+        if (!user.IsActive || !BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
+            return InvalidCredentials();
+
+        var activeMemberships = await _context.BusinessUsers
+            .IgnoreQueryFilters()
+            .Include(membership => membership.Tenant)
+            .Where(membership => membership.UserId == user.Id && membership.IsActive)
+            .OrderBy(membership => membership.Tenant.Name)
+            .ToListAsync();
+
+        if (activeMemberships.Count == 0)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                code = "NO_ACTIVE_MEMBERSHIPS",
+                message = "This account has no active clinic memberships."
+            });
+        }
+
+        var eligibleMemberships = new List<BusinessUser>();
+        foreach (var membership in activeMemberships)
+        {
+            if (membership.Tenant != null &&
+                await TenantAccessErrorAsync(membership.Tenant) == null)
+            {
+                eligibleMemberships.Add(membership);
+            }
+        }
+
+        if (eligibleMemberships.Count == 0)
+        {
+            var suspendedTenant = activeMemberships
+                .Select(membership => membership.Tenant)
+                .FirstOrDefault(tenant => tenant?.IsSuspended == true);
+            if (suspendedTenant != null)
+                return TenantAccessError(suspendedTenant);
+
+            var pendingTenant = activeMemberships
+                .Select(membership => membership.Tenant)
+                .FirstOrDefault(tenant => tenant?.SubscriptionStatus == SubscriptionStatus.PendingApproval);
+            if (pendingTenant != null)
+                return TenantAccessError(pendingTenant);
+
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                code = "TENANT_ACCESS_UNAVAILABLE",
+                message = "No clinic membership is currently available."
+            });
+        }
+
+        if (eligibleMemberships.Count == 1)
+            return await CompleteMembershipLoginAsync(user, eligibleMemberships[0]);
+
+        var selectionToken = _jwtService.GenerateMembershipSelectionToken(user.Id);
+        return Ok(new
+        {
+            selectionRequired = true,
+            selectionToken = selectionToken.Token,
+            expiresAtUtc = selectionToken.ExpiresAtUtc,
+            memberships = eligibleMemberships.Select(membership => new
+            {
+                id = membership.Id,
+                tenantName = membership.Tenant.Name,
+                roleLabel = membership.RoleLabel,
+                role = membership.Role
+            })
+        });
+    }
+
+    [AllowAnonymous]
+    [HttpPost("login/select-membership")]
+    public async Task<IActionResult> SelectMembership(MembershipSelectionLoginRequest request)
+    {
+        var userId = _jwtService.TryValidateMembershipSelectionToken(request.SelectionToken);
+        if (!userId.HasValue)
+        {
+            return Unauthorized(new
+            {
+                code = "INVALID_SELECTION_TOKEN",
+                message = "The clinic selection session is invalid or expired. Please sign in again."
+            });
+        }
 
         var user = await _context.Users
             .IgnoreQueryFilters()
-            .Where(x => x.Email.ToLower() == normalizedEmail)
-            .OrderByDescending(x => x.FullName != null) // עדיף מי שיש לו שם
-            .FirstOrDefaultAsync();
+            .FirstOrDefaultAsync(candidate => candidate.Id == userId.Value);
 
         if (user == null || !user.IsActive)
-            return Unauthorized(new
-            {
-                code = "INVALID_CREDENTIALS",
-                message = "Email or password is incorrect"
-            });
+            return InvalidCredentials();
 
-        if (!BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
-            return Unauthorized(new
-            {
-                code = "INVALID_CREDENTIALS",
-                message = "Email or password is incorrect"
-            });
-
-        var tenant = await _context.Tenants
+        var membership = await _context.BusinessUsers
             .IgnoreQueryFilters()
-            .AsNoTracking()
-            .FirstOrDefaultAsync(t => t.Id == user.TenantId);
+            .Include(candidate => candidate.Tenant)
+            .FirstOrDefaultAsync(candidate =>
+                candidate.Id == request.MembershipId &&
+                candidate.UserId == user.Id);
 
-        if (tenant != null && tenant.IsSuspended)
+        if (membership == null)
         {
-            var language = _onboardingLocalization.ResolveLanguage(tenant.PreferredLanguage, Request.Headers["Accept-Language"].ToString());
+            return Forbid();
+        }
+
+        if (!membership.IsActive)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                code = "MEMBERSHIP_INACTIVE",
+                message = "This clinic membership is inactive."
+            });
+        }
+
+        if (membership.Tenant == null)
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                code = "TENANT_ACCESS_UNAVAILABLE",
+                message = "This clinic is unavailable."
+            });
+
+        var accessError = await TenantAccessErrorAsync(membership.Tenant);
+        if (accessError != null)
+            return accessError;
+
+        return await CompleteMembershipLoginAsync(user, membership);
+    }
+
+    private IActionResult InvalidCredentials() => Unauthorized(new
+    {
+        code = "INVALID_CREDENTIALS",
+        message = "Email or password is incorrect"
+    });
+
+    private ObjectResult? TenantAccessError(Tenant tenant)
+    {
+        if (tenant.IsSuspended)
+        {
+            var language = _onboardingLocalization.ResolveLanguage(
+                tenant.PreferredLanguage,
+                Request.Headers["Accept-Language"].ToString());
             return StatusCode(StatusCodes.Status403Forbidden, new
             {
                 code = "ACCOUNT_SUSPENDED",
@@ -349,9 +485,11 @@ public class AuthController : ControllerBase
             });
         }
 
-        if (tenant != null && tenant.SubscriptionStatus == SubscriptionStatus.PendingApproval)
+        if (tenant.SubscriptionStatus == SubscriptionStatus.PendingApproval)
         {
-            var language = _onboardingLocalization.ResolveLanguage(tenant.PreferredLanguage, Request.Headers["Accept-Language"].ToString());
+            var language = _onboardingLocalization.ResolveLanguage(
+                tenant.PreferredLanguage,
+                Request.Headers["Accept-Language"].ToString());
             return StatusCode(StatusCodes.Status403Forbidden, new
             {
                 code = "ACCOUNT_PENDING_APPROVAL",
@@ -359,25 +497,57 @@ public class AuthController : ControllerBase
             });
         }
 
+        return null;
+    }
+
+    private async Task<ObjectResult?> TenantAccessErrorAsync(Tenant tenant)
+    {
+        var accessError = TenantAccessError(tenant);
+        if (accessError != null)
+            return accessError;
+
+        if (await _tenantAccessValidator.IsTenantAllowedAsync(tenant.Id, HttpContext.RequestAborted))
+            return null;
+
+        var language = _onboardingLocalization.ResolveLanguage(
+            tenant.PreferredLanguage,
+            Request.Headers["Accept-Language"].ToString());
+        return StatusCode(StatusCodes.Status403Forbidden, new
+        {
+            code = "ACCOUNT_SUSPENDED",
+            message = _onboardingLocalization.GetMessage("ACCOUNT_SUSPENDED", language)
+        });
+    }
+
+    private async Task<IActionResult> CompleteMembershipLoginAsync(User user, BusinessUser membership)
+    {
         user.LastLoginAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
 
-        var token = _jwtService.GenerateToken(user, user.TenantId);
-
-        var permissions = await _context.UserPermissions
-            .Where(p => p.UserId == user.Id)
-            .Select(p => p.Permission.Key)
+        var permissions = await _context.BusinessUserPermissions
+            .IgnoreQueryFilters()
+            .Where(permission => permission.BusinessUserId == membership.Id)
+            .Select(permission => permission.Permission.Key)
             .ToListAsync();
 
-        return Ok(new {
-            token = token,
-            user = new {
+        var token = _jwtService.GenerateToken(
+            user,
+            membership.TenantId,
+            membership.Role,
+            permissions);
+
+        return Ok(new
+        {
+            token,
+            user = new
+            {
                 id = user.Id,
                 email = user.Email,
                 name = user.FullName,
-                role = user.Role,
-                businessId = user.TenantId,
-                permissions = permissions,
+                role = membership.Role.ToLowerInvariant(),
+                roleLabel = membership.RoleLabel,
+                businessId = membership.TenantId,
+                permissions,
                 stampUrl = user.StampUrl,
                 useStamp = user.UseStamp
             }
@@ -440,22 +610,37 @@ public class AuthController : ControllerBase
     public async Task<IActionResult> GetCurrentUser()
     {
         var userId = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
-        
-        if (string.IsNullOrEmpty(userId) || !Guid.TryParse(userId, out var userGuid))
+        var tenantIdClaim = User.FindFirst("tenant_id")?.Value;
+
+        if (!Guid.TryParse(userId, out var userGuid) ||
+            !Guid.TryParse(tenantIdClaim, out var tenantId))
             return Unauthorized();
 
-        // Ignore query filters since we don't have tenant context yet
         var user = await _context.Users
             .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(u => u.Id == userGuid);
-        
+            .FirstOrDefaultAsync(candidate => candidate.Id == userGuid);
+
         if (user == null || !user.IsActive)
             return Unauthorized();
 
-        var permissions = await _context.UserPermissions
-            .Where(up => up.UserId == user.Id)
-            .Include(up => up.Permission)
-            .Select(up => up.Permission.Key)
+        var membership = await _context.BusinessUsers
+            .IgnoreQueryFilters()
+            .Include(candidate => candidate.Tenant)
+            .FirstOrDefaultAsync(candidate =>
+                candidate.UserId == user.Id &&
+                candidate.TenantId == tenantId);
+
+        if (membership == null || !membership.IsActive || membership.Tenant == null)
+            return Unauthorized();
+
+        var accessError = await TenantAccessErrorAsync(membership.Tenant);
+        if (accessError != null)
+            return accessError;
+
+        var permissions = await _context.BusinessUserPermissions
+            .IgnoreQueryFilters()
+            .Where(permission => permission.BusinessUserId == membership.Id)
+            .Select(permission => permission.Permission.Key)
             .ToListAsync();
 
         return Ok(new
@@ -463,8 +648,9 @@ public class AuthController : ControllerBase
             id = user.Id.ToString(),
             email = user.Email,
             name = user.FullName,
-            role = user.Role.ToLower(),
-            businessId = user.TenantId.ToString(),
+            role = membership.Role.ToLowerInvariant(),
+            roleLabel = membership.RoleLabel,
+            businessId = membership.TenantId.ToString(),
             permissions = permissions,
             stampUrl = user.StampUrl,
             useStamp = user.UseStamp

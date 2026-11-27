@@ -30,18 +30,22 @@ public class ImagingInterpretationsController : ControllerBase
         _emailService = emailService;
     }
 
+    private IQueryable<User> CurrentTenantInterpreters() =>
+        from membership in _context.BusinessUsers.IgnoreQueryFilters().AsNoTracking()
+        join user in _context.Users.IgnoreQueryFilters().AsNoTracking()
+            on membership.UserId equals user.Id
+        where membership.TenantId == _tenant.TenantId &&
+              membership.IsActive &&
+              membership.Role == "Interpreter"
+        select user;
+
     [HttpGet("interpreters")]
     public async Task<IActionResult> GetInterpreters(CancellationToken cancellationToken)
     {
         if (_tenant.TenantId == Guid.Empty)
             return Unauthorized();
 
-        var interpreters = await _context.Users
-            .AsNoTracking()
-            .Where(user =>
-                user.TenantId == _tenant.TenantId &&
-                user.IsActive &&
-                user.Role == "Interpreter")
+        var interpreters = await CurrentTenantInterpreters()
             .OrderBy(user => user.FullName)
             .Select(user => new
             {
@@ -66,12 +70,8 @@ public class ImagingInterpretationsController : ControllerBase
         if (order == null)
             return NotFound();
 
-        var interpreter = await _context.Users
-            .FirstOrDefaultAsync(user =>
-                user.Id == request.AssignedInterpreterId &&
-                user.TenantId == _tenant.TenantId &&
-                user.IsActive &&
-                user.Role == "Interpreter", cancellationToken);
+        var interpreter = await CurrentTenantInterpreters()
+            .FirstOrDefaultAsync(user => user.Id == request.AssignedInterpreterId, cancellationToken);
         if (interpreter == null)
             return NotFound();
 
@@ -177,7 +177,10 @@ public class ImagingInterpretationsController : ControllerBase
                 request.ImagingOrderId,
                 request.ImagingStudyId,
                 request.AssignedInterpreterId,
-                request.AssignedInterpreter.FullName ?? string.Empty,
+                _context.Users.IgnoreQueryFilters()
+                    .Where(user => user.Id == request.AssignedInterpreterId)
+                    .Select(user => user.FullName)
+                    .FirstOrDefault() ?? string.Empty,
                 _context.InterpretationReports
                     .Where(report =>
                         report.TenantId == _tenant.TenantId &&
@@ -259,7 +262,10 @@ public class ImagingInterpretationsController : ControllerBase
                 item.ImagingOrderId,
                 item.ImagingStudyId,
                 item.AssignedInterpreterId,
-                item.AssignedInterpreter.FullName ?? string.Empty,
+                _context.Users.IgnoreQueryFilters()
+                    .Where(user => user.Id == item.AssignedInterpreterId)
+                    .Select(user => user.FullName)
+                    .FirstOrDefault() ?? string.Empty,
                 _context.InterpretationReports
                     .Where(report =>
                         report.TenantId == _tenant.TenantId &&
@@ -391,7 +397,10 @@ public class ImagingInterpretationsController : ControllerBase
                 request.ImagingOrder.ClientId,
                 request.ImagingOrder.Client.FullName,
                 request.AssignedInterpreterId,
-                request.AssignedInterpreter.FullName ?? string.Empty,
+                _context.Users.IgnoreQueryFilters()
+                    .Where(user => user.Id == request.AssignedInterpreterId)
+                    .Select(user => user.FullName)
+                    .FirstOrDefault() ?? string.Empty,
                 request.Status,
                 request.RequestedAt,
                 request.StartedAt,

@@ -28,17 +28,34 @@ public class PermissionHandler : AuthorizationHandler<PermissionRequirement>
         if (!Guid.TryParse(userId, out var userGuid))
             return;
 
-        // Admin role bypasses all permission checks
+        var tenantId = context.User.FindFirst("tenant_id")?.Value;
+        if (!Guid.TryParse(tenantId, out var tenantGuid))
+            return;
+
+        var membershipId = await _context.BusinessUsers
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(membership =>
+                membership.UserId == userGuid &&
+                membership.TenantId == tenantGuid &&
+                membership.IsActive)
+            .Select(membership => (Guid?)membership.Id)
+            .FirstOrDefaultAsync();
+
+        if (!membershipId.HasValue)
+            return;
+
+        // Admin role bypasses permission checks only within an active membership.
         if (context.User.IsInRole("Admin"))
         {
             context.Succeed(requirement);
             return;
         }
 
-        // Load all user permissions
-        var permissions = await _context.UserPermissions
-            .Include(up => up.Permission)
-            .Where(up => up.UserId == userGuid)
+        var permissions = await _context.BusinessUserPermissions
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(permission => permission.BusinessUserId == membershipId.Value)
             .Select(up => up.Permission.Key)
             .ToListAsync();
 

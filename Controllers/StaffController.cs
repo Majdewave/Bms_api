@@ -73,6 +73,67 @@ public class StaffController : ControllerBase
         _ => null
     };
 
+    private static string NormalizeEmail(string email) => email.Trim().ToUpperInvariant();
+
+    private async Task<IActionResult?> ValidatePermissionKeysAsync(IEnumerable<string>? permissionKeys)
+    {
+        var requestedKeys = permissionKeys?.Distinct(StringComparer.Ordinal).ToList() ?? [];
+        if (requestedKeys.Count == 0)
+            return null;
+
+        var knownKeys = await _context.Permissions
+            .AsNoTracking()
+            .Where(permission => requestedKeys.Contains(permission.Key))
+            .Select(permission => permission.Key)
+            .ToListAsync();
+        var unknownKeys = requestedKeys.Except(knownKeys, StringComparer.Ordinal).ToArray();
+
+        return unknownKeys.Length == 0
+            ? null
+            : BadRequest(new
+            {
+                code = "UNKNOWN_PERMISSION_KEYS",
+                message = $"Unknown permission key(s): {string.Join(", ", unknownKeys)}.",
+                invalidKeys = unknownKeys
+            });
+    }
+
+    private Task<List<User>> FindUsersByEmailAsync(string normalizedEmail) =>
+        _context.Users
+            .IgnoreQueryFilters()
+            .Where(user =>
+                user.NormalizedEmail == normalizedEmail ||
+                (user.NormalizedEmail == null && user.Email.Trim().ToUpper() == normalizedEmail))
+            .ToListAsync();
+
+    private async Task SyncBusinessUserPermissionsAsync(
+        BusinessUser businessUser,
+        IEnumerable<string>? permissionKeys)
+    {
+        var existingPermissions = await _context.BusinessUserPermissions
+            .Where(permission => permission.BusinessUserId == businessUser.Id)
+            .ToListAsync();
+        _context.BusinessUserPermissions.RemoveRange(existingPermissions);
+
+        var requestedKeys = permissionKeys?.Distinct(StringComparer.Ordinal).ToList() ?? [];
+        if (requestedKeys.Count == 0)
+            return;
+
+        var permissions = await _context.Permissions
+            .Where(permission => requestedKeys.Contains(permission.Key))
+            .ToListAsync();
+
+        foreach (var permission in permissions)
+        {
+            _context.BusinessUserPermissions.Add(new BusinessUserPermission
+            {
+                Id = Guid.NewGuid(),
+                BusinessUserId = businessUser.Id,
+                PermissionId = permission.Id
+            });
+        }
+    }
+
     private async Task SyncDepartmentsAsync(Guid staffId, IEnumerable<Guid>? departmentIds, bool requiresDepartment)
     {
         var normalizedDepartmentIds = departmentIds?
@@ -121,27 +182,17 @@ public class StaffController : ControllerBase
     private async Task<StaffResponse> BuildResponseAsync(BusinessUser businessUser)
     {
         var user = businessUser.User;
-        var permissionKeys = await _context.UserPermissions
-            .Where(up => up.UserId == user.Id)
-            .Select(up => up.Permission.Key)
+        var permissionKeys = await _context.BusinessUserPermissions
+            .Where(permission => permission.BusinessUserId == businessUser.Id)
+            .Select(permission => permission.Permission.Key)
             .ToListAsync();
         var departmentIds = await GetDepartmentIdsAsync(businessUser.Id);
 
-        return new StaffResponse(
-            businessUser.Id,
-            user.Id,
-            user.Email,
-            user.FullName ?? string.Empty,
-            user.RoleLabel ?? string.Empty,
-            user.Role,
-            user.IsActive,
+        return BuildResponse(
+            businessUser,
             permissionKeys,
             departmentIds,
-            user.LastLoginAt,
-            user.StampUrl,
-            user.UseStamp,
-            await IsOwnerAsync(user.Id)
-        );
+            await IsOwnerAsync(user.Id));
     }
 
     private Task<bool> IsOwnerAsync(Guid userId) => _context.Tenants
@@ -158,6 +209,21 @@ public class StaffController : ControllerBase
         return tenant is not null &&
             BusinessPlanEntitlement.HasCurrentBusinessCapabilities(tenant.ProductType, tenant.Plan);
     }
+
+    private static StaffResponse BuildResponse(BusinessUser businessUser, IReadOnlyList<string> permissions, IReadOnlyList<Guid> departmentIds, bool isOwner) => new(
+        businessUser.Id,
+        businessUser.UserId,
+        businessUser.User.Email,
+        businessUser.User.FullName ?? string.Empty,
+        businessUser.RoleLabel ?? string.Empty,
+        businessUser.Role,
+        businessUser.IsActive,
+        permissions.ToList(),
+        departmentIds.ToList(),
+        businessUser.User.LastLoginAt,
+        businessUser.User.StampUrl,
+        businessUser.User.UseStamp,
+        isOwner);
 
     private static StaffResponse BuildResponse(User user, Guid id, IReadOnlyList<string> permissions, IReadOnlyList<Guid> departmentIds, bool isOwner) => new(
         id,
@@ -186,19 +252,23 @@ public class StaffController : ControllerBase
             .FirstOrDefaultAsync();
 
         var staff = await _context.BusinessUsers
+            .IgnoreQueryFilters()
             .Include(bu => bu.User)
             .Where(bu => bu.TenantId == _tenant.TenantId)
             .ToListAsync();
 
         var staffIds = staff.Select(member => member.Id).ToList();
-        var userIds = staff.Select(member => member.UserId).ToList();
-        var permissionRows = await _context.UserPermissions
-            .Where(up => userIds.Contains(up.UserId))
-            .Select(up => new { up.UserId, PermissionKey = up.Permission.Key })
+        var permissionRows = await _context.BusinessUserPermissions
+            .Where(permission => staffIds.Contains(permission.BusinessUserId))
+            .Select(permission => new
+            {
+                permission.BusinessUserId,
+                PermissionKey = permission.Permission.Key
+            })
             .ToListAsync();
 
         var permissionMap = permissionRows
-            .GroupBy(row => row.UserId)
+            .GroupBy(row => row.BusinessUserId)
             .ToDictionary(group => group.Key, group => group.Select(item => item.PermissionKey).ToList());
 
         var departmentMap = await _context.StaffDepartments
@@ -207,9 +277,8 @@ public class StaffController : ControllerBase
             .ToDictionaryAsync(group => group.Key, group => group.Select(item => item.DepartmentId).OrderBy(id => id).ToList());
 
         var staffResponse = staff.Select(bu => BuildResponse(
-            bu.User,
-            bu.Id,
-            permissionMap.TryGetValue(bu.UserId, out var keys) ? keys : new List<string>(),
+            bu,
+            permissionMap.TryGetValue(bu.Id, out var keys) ? keys : new List<string>(),
             departmentMap.TryGetValue(bu.Id, out var ids) ? ids : new List<Guid>(),
             bu.User.Id == ownerUserId
         )).ToList();
@@ -248,10 +317,8 @@ public class StaffController : ControllerBase
         if (!await CanManageStaffAsync()) return Forbid();
         // Find BusinessUser by Id and TenantId
         var businessUser = await _context.BusinessUsers
-            //.IgnoreQueryFilters()
+            .IgnoreQueryFilters()
             .Include(bu => bu.User)
-            .ThenInclude(u => u.Permissions)
-            .ThenInclude(up => up.Permission)
             .FirstOrDefaultAsync(bu =>(bu.Id == id || bu.UserId == id) && bu.TenantId == _tenant.TenantId);
       
         if (businessUser == null)
@@ -271,70 +338,113 @@ public class StaffController : ControllerBase
     [HttpPost]
     public async Task<IActionResult> Create(CreateStaffRequest request)
     {
+        if (_tenant.TenantId == Guid.Empty)
+            return Forbid();
         if (!await CanManageStaffAsync()) return Forbid();
-        if (await _context.Users.AnyAsync(u => u.Email == request.Email))
-            return BadRequest("Email already exists.");
 
         var role = NormalizeRole(request.Role);
         if (role == null)
             return BadRequest("Role must be Admin, Staff, Interpreter, or Technician.");
 
+        var permissionError = await ValidatePermissionKeysAsync(request.Permissions);
+        if (permissionError != null)
+            return permissionError;
+
+        var normalizedEmail = NormalizeEmail(request.Email);
+        if (normalizedEmail.Length == 0)
+            return BadRequest("Email is required.");
+
+        var matchingUsers = await FindUsersByEmailAsync(normalizedEmail);
+        if (matchingUsers.Count > 1)
+            return Conflict("Multiple existing accounts use this email. Resolve the duplicate identities before adding this user.");
+
+        var user = matchingUsers.SingleOrDefault();
+        var isNewUser = user == null;
+        if (user != null)
+        {
+            var existingMembership = await _context.BusinessUsers
+                .IgnoreQueryFilters()
+                .AnyAsync(membership =>
+                    membership.UserId == user.Id &&
+                    membership.TenantId == _tenant.TenantId);
+
+            if (existingMembership)
+                return Conflict("User already belongs to this clinic.");
+        }
+
         var permissions = role == "Staff" ? request.Permissions : [];
         var departmentIds = role is "Interpreter" or "Technician" ? [] : request.DepartmentIds;
 
-        if (role != "Interpreter" && string.IsNullOrWhiteSpace(request.Password))
+        if (isNewUser && role != "Interpreter" && string.IsNullOrWhiteSpace(request.Password))
             return BadRequest("Password is required for Admin, Staff, and Technician users.");
 
-        var hashed = role == "Interpreter"
-            ? string.Empty
-            : BCrypt.Net.BCrypt.HashPassword(request.Password!);
-
-        var user = new User
+        var now = DateTime.UtcNow;
+        if (isNewUser)
         {
-            Id = Guid.NewGuid(),
-            Email = request.Email,
-            PasswordHash = hashed,
-            Role = role,
-            RoleLabel = request.RoleLabel,
-            FullName = request.FullName,
-            UseStamp = request.UseStamp,
-            IsActive = role != "Interpreter",
-            CreatedAt = DateTime.UtcNow,
-            TenantId = _tenant.TenantId
-        };
+            user = new User
+            {
+                Id = Guid.NewGuid(),
+                Email = request.Email.Trim(),
+                NormalizedEmail = normalizedEmail,
+                PasswordHash = role == "Interpreter"
+                    ? string.Empty
+                    : BCrypt.Net.BCrypt.HashPassword(request.Password!),
+                Role = role,
+                RoleLabel = request.RoleLabel,
+                FullName = request.FullName,
+                UseStamp = request.UseStamp,
+                IsActive = role != "Interpreter",
+                CreatedAt = now,
+                TenantId = _tenant.TenantId
+            };
 
-        _context.Users.Add(user);
+            _context.Users.Add(user);
+        }
+        else if (user!.NormalizedEmail == null)
+        {
+            user.NormalizedEmail = normalizedEmail;
+        }
 
-        _context.BusinessUsers.Add(new BusinessUser
+        var resolvedUser = user ?? throw new InvalidOperationException("Failed to resolve staff identity.");
+        var businessUser = new BusinessUser
         {
             Id = Guid.NewGuid(),
             TenantId = _tenant.TenantId,
-            UserId = user.Id
-        });
+            UserId = resolvedUser.Id,
+            User = resolvedUser,
+            Role = role,
+            RoleLabel = request.RoleLabel,
+            IsActive = isNewUser ? role != "Interpreter" : true,
+            CreatedAt = now
+        };
+        _context.BusinessUsers.Add(businessUser);
 
-        // Assign permissions only for Staff users
         if (role == "Staff" && permissions.Any())
         {
             var allowedPermissions = await _context.Permissions
-            .Where(p => permissions.Contains(p.Key))
+                .Where(permission => permissions.Contains(permission.Key))
                 .ToListAsync();
 
             foreach (var permission in allowedPermissions)
             {
-                _context.UserPermissions.Add(new UserPermission
+                _context.BusinessUserPermissions.Add(new BusinessUserPermission
                 {
                     Id = Guid.NewGuid(),
-                    UserId = user.Id,
+                    BusinessUserId = businessUser.Id,
                     PermissionId = permission.Id
                 });
+
+                if (isNewUser)
+                {
+                    _context.UserPermissions.Add(new UserPermission
+                    {
+                        Id = Guid.NewGuid(),
+                        UserId = resolvedUser.Id,
+                        PermissionId = permission.Id
+                    });
+                }
             }
         }
-
-        await _context.SaveChangesAsync();
-
-        var businessUser = await _context.BusinessUsers.FirstOrDefaultAsync(bu => bu.UserId == user.Id && bu.TenantId == _tenant.TenantId);
-        if (businessUser == null)
-            return StatusCode(StatusCodes.Status500InternalServerError, "Failed to create staff.");
 
         try
         {
@@ -347,12 +457,13 @@ public class StaffController : ControllerBase
         {
             return BadRequest(ex.Message);
         }
+
         await _context.SaveChangesAsync();
 
-        if (role == "Interpreter")
+        if (isNewUser && role == "Interpreter")
         {
             var inviteSent = await _authService.SendInviteToExistingUserAsync(
-                user.Id,
+                resolvedUser.Id,
                 _tenant.TenantId);
 
             if (!inviteSent)
@@ -362,6 +473,7 @@ public class StaffController : ControllerBase
                     "Interpreter was created, but the invitation could not be sent.");
             }
         }
+
         return CreatedAtAction(nameof(GetAll), await BuildResponseAsync(businessUser));
     }
 
@@ -376,8 +488,8 @@ public class StaffController : ControllerBase
             .FirstOrDefaultAsync();
 
         var businessUser = await _context.BusinessUsers
+            .IgnoreQueryFilters()
             .Include(bu => bu.User)
-            .ThenInclude(u => u.Permissions)
             .FirstOrDefaultAsync(bu => (bu.Id == id || bu.UserId == id) && bu.TenantId == _tenant.TenantId);
 
         var user = businessUser?.User;
@@ -394,6 +506,10 @@ public class StaffController : ControllerBase
         if (role == null)
             return BadRequest("Role must be Admin, Staff, Interpreter, or Technician.");
 
+        var permissionError = await ValidatePermissionKeysAsync(request.Permissions);
+        if (permissionError != null)
+            return permissionError;
+
         var isOwner = ownerUserId == user.Id;
         if (isOwner && (!request.IsActive || role != "Admin"))
             return Conflict("The tenant owner cannot be deactivated or changed from the Admin role.");
@@ -403,56 +519,86 @@ public class StaffController : ControllerBase
 
         var permissions = role == "Staff" ? request.Permissions : [];
         var departmentIds = role is "Interpreter" or "Technician" ? [] : request.DepartmentIds;
+        var hasOtherMemberships = businessUser != null && await _context.BusinessUsers
+            .IgnoreQueryFilters()
+            .AnyAsync(membership =>
+                membership.UserId == user.Id &&
+                membership.TenantId != _tenant.TenantId);
+        var updateLegacyUser = businessUser == null ||
+            (!hasOtherMemberships && user.TenantId == _tenant.TenantId);
 
-        user.FullName = request.FullName;
-        user.Email = request.Email;
-        user.RoleLabel = request.RoleLabel;
-        user.IsActive = request.IsActive;
-        user.UseStamp = request.UseStamp;
-        user.Role = role;
-
-        // update password
-        if (!string.IsNullOrWhiteSpace(request.Password))
+        if (!updateLegacyUser &&
+            (NormalizeEmail(request.Email) != (user.NormalizedEmail ?? NormalizeEmail(user.Email)) ||
+             !string.IsNullOrWhiteSpace(request.Password)))
         {
-            user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password);
+            return Conflict("Email and password are shared by the existing account and cannot be changed from this tenant membership.");
         }
 
-        // Remove old permissions
-        if (!isOwner)
+        if (updateLegacyUser)
         {
-            var existingPermissions = await _context.UserPermissions
-                .Where(up => up.UserId == user.Id)
-                .ToListAsync();
+            var normalizedEmail = NormalizeEmail(request.Email);
+            if (normalizedEmail.Length == 0)
+                return BadRequest("Email is required.");
 
-            _context.UserPermissions.RemoveRange(existingPermissions);
-        }
+            var matchingUsers = await FindUsersByEmailAsync(normalizedEmail);
+            if (matchingUsers.Any(candidate => candidate.Id != user.Id))
+                return Conflict("Email already exists.");
 
-        // Assign permissions ONLY if Staff
-        if (!isOwner && user.Role == "Staff" && permissions.Any())
-        {
-            var allowedPermissions = await _context.Permissions
-            .Where(p => permissions.Contains(p.Key))
-                .ToListAsync();
+            user.Email = request.Email.Trim();
+            user.NormalizedEmail = normalizedEmail;
+            user.FullName = request.FullName;
+            user.RoleLabel = request.RoleLabel;
+            user.IsActive = request.IsActive;
+            user.UseStamp = request.UseStamp;
+            user.Role = role;
 
-            foreach (var permission in allowedPermissions)
+            if (!string.IsNullOrWhiteSpace(request.Password))
+                user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password);
+
+            if (!isOwner)
             {
-                _context.UserPermissions.Add(new UserPermission
+                var existingPermissions = await _context.UserPermissions
+                    .Where(permission => permission.UserId == user.Id)
+                    .ToListAsync();
+                _context.UserPermissions.RemoveRange(existingPermissions);
+
+                if (role == "Staff" && permissions.Any())
                 {
-                    Id = Guid.NewGuid(),
-                    UserId = user.Id,
-                    PermissionId = permission.Id
-                });
+                    var allowedPermissions = await _context.Permissions
+                        .Where(permission => permissions.Contains(permission.Key))
+                        .ToListAsync();
+
+                    foreach (var permission in allowedPermissions)
+                    {
+                        _context.UserPermissions.Add(new UserPermission
+                        {
+                            Id = Guid.NewGuid(),
+                            UserId = user.Id,
+                            PermissionId = permission.Id
+                        });
+                    }
+                }
             }
         }
 
         if (businessUser != null)
         {
+            businessUser.Role = role;
+            businessUser.RoleLabel = request.RoleLabel;
+            businessUser.IsActive = request.IsActive;
+            businessUser.UpdatedAt = DateTime.UtcNow;
+
+            if (!isOwner)
+            {
+                await SyncBusinessUserPermissionsAsync(businessUser, permissions);
+            }
+
             try
             {
                 await SyncDepartmentsAsync(
                     businessUser.Id,
                     departmentIds,
-                    user.Role == "Staff" && !(await HasCurrentBusinessCapabilitiesAsync()));
+                    role == "Staff" && !(await HasCurrentBusinessCapabilitiesAsync()));
             }
             catch (InvalidOperationException ex)
             {
@@ -485,12 +631,21 @@ public class StaffController : ControllerBase
 
         // Find BusinessUser by id (not User)
         var businessUser = await _context.BusinessUsers
+            .IgnoreQueryFilters()
             .Include(bu => bu.User)
             .FirstOrDefaultAsync(bu => bu.Id == id && bu.TenantId == _tenant.TenantId);
 
         if (businessUser == null)
             return NotFound("Staff not found");
 
+        if (businessUser.User.TenantId != _tenant.TenantId ||
+            await _context.BusinessUsers.IgnoreQueryFilters()
+                .AnyAsync(membership =>
+                    membership.UserId == businessUser.UserId &&
+                    membership.TenantId != _tenant.TenantId))
+        {
+            return Conflict("The shared account stamp cannot be changed from this tenant membership.");
+        }
 
         var fileExtension = Path.GetExtension(file.FileName).ToLower();
         var timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss");
@@ -517,165 +672,80 @@ public class StaffController : ControllerBase
         return Ok(new { stampUrl = businessUser.User.StampUrl, useStamp = businessUser.User.UseStamp });
     }
 
-    // DELETE /api/staff/{id}
-    [HttpDelete("{id}")]
-    public async Task<IActionResult> Delete(Guid id)
+    // DELETE /api/staff/{userId}
+    [HttpDelete("{userId:guid}")]
+    public async Task<IActionResult> Delete(Guid userId)
     {
         if (!await CanManageStaffAsync()) return Forbid();
+
+        var tenantId = _tenant.TenantId;
         var ownerUserId = await _context.Tenants
-            .Where(tenant => tenant.Id == _tenant.TenantId)
+            .Where(tenant => tenant.Id == tenantId)
             .Select(tenant => tenant.OwnerUserId)
             .FirstOrDefaultAsync();
 
-        if (ownerUserId == id)
+        if (ownerUserId == userId)
             return Conflict("The tenant owner cannot be deleted.");
 
-        // 1. Log current tenant
-        var currentTenant = _tenant.TenantId;
-        Console.WriteLine($"[DELETE Staff] Current TenantId: {currentTenant}");
-
-        // 2. Find business user with IgnoreQueryFilters for debugging
         var businessUser = await _context.BusinessUsers
-           // .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(bu => bu.Id == id && bu.TenantId == _tenant.TenantId);
-
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(membership =>
+                membership.UserId == userId &&
+                membership.TenantId == tenantId);
         if (businessUser == null)
-        {
-            Console.WriteLine($"[DELETE Staff] BusinessUser not found for Id: {id}");
             return NotFound();
-        }
 
-        // 2. Compare with DB TenantId
-        Console.WriteLine($"[DELETE Staff] BusinessUser.TenantId: {businessUser.TenantId}");
-        if (businessUser.TenantId != currentTenant)
-        {
-            Console.WriteLine($"[DELETE Staff] TenantId mismatch! Request: {currentTenant}, DB: {businessUser.TenantId}");
-            return Forbid();
-        }
-
-        // 3. Find user
-        var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == businessUser.UserId);
+        var user = await _context.Users
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(candidate => candidate.Id == userId);
         if (user == null)
-        {
-            Console.WriteLine($"[DELETE Staff] User not found for BusinessUser.UserId: {businessUser.UserId}");
             return NotFound();
-        }
 
-        if (ownerUserId == user.Id)
-            return Conflict("The tenant owner cannot be deleted.");
-
-        var hasInterpretationHistory = await _context.InterpretationRequests.AnyAsync(request =>
-            request.TenantId == _tenant.TenantId &&
-            (request.AssignedInterpreterId == user.Id || request.RequestedByUserId == user.Id));
-
-        if (hasInterpretationHistory)
-            return Conflict("User cannot be deleted because they are linked to an interpretation request.");
-
-        // Remove related permissions
-        var userPermissions = await _context.UserPermissions
-            .Where(up => up.UserId == user.Id)
+        var membershipPermissions = await _context.BusinessUserPermissions
+            .Where(permission => permission.BusinessUserId == businessUser.Id)
             .ToListAsync();
-        _context.UserPermissions.RemoveRange(userPermissions);
+        _context.BusinessUserPermissions.RemoveRange(membershipPermissions);
 
-        // Remove business user link
-        _context.BusinessUsers.Remove(businessUser);
+        var departmentLinks = await _context.StaffDepartments
+            .Where(link => link.TenantId == tenantId && link.StaffId == businessUser.Id)
+            .ToListAsync();
+        _context.StaffDepartments.RemoveRange(departmentLinks);
+
+        var appointments = await _context.Appointments
+            .Where(appointment =>
+                appointment.TenantId == tenantId &&
+                appointment.StaffId == businessUser.Id)
+            .ToListAsync();
+        foreach (var appointment in appointments)
+            appointment.StaffId = null;
 
         var currentUserId = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
         Guid? performedByUserId = null;
         if (Guid.TryParse(currentUserId, out var parsedUserId))
             performedByUserId = parsedUserId;
 
-        User? currentUser = null;
-        if (performedByUserId.HasValue)
-            currentUser = await _context.Users.FirstOrDefaultAsync(u => u.Id == performedByUserId.Value);
-
+        var currentUser = performedByUserId.HasValue
+            ? await _context.Users.IgnoreQueryFilters()
+                .FirstOrDefaultAsync(candidate => candidate.Id == performedByUserId.Value)
+            : null;
         var performedByLabel = currentUser != null
             ? $"{currentUser.Role} - {currentUser.FullName}"
             : "Admin";
 
-        var isStaff = user.Role == "Staff";
-
-        // 1. מחיקת appointments שנוצרו ע"י המשתמש
-        var appointments = await _context.Appointments
-            .Where(a => a.TenantId == _tenant.TenantId)
-            .Where(a => a.CreatedByUserId == user.Id)
-            .ToListAsync();
-
-        _context.Appointments.RemoveRange(appointments);
-
-        // 2. ניתוק StaffId (בגלל Restrict)
-        var staffAppointments = await _context.Appointments
-            //.IgnoreQueryFilters()
-            .Where(a => a.StaffId == businessUser.Id)
-            .ToListAsync();
-
-        foreach (var a in staffAppointments)
-        {
-            a.StaffId = null;
-        }
-
-        // 3. מחיקת חתימה (Stamp)
-        if (!string.IsNullOrEmpty(user.StampUrl))
-        {
-            if (Uri.TryCreate(user.StampUrl, UriKind.Absolute, out var uri))
-            {
-                var key = uri.AbsolutePath.TrimStart('/');
-                await _fileStorage.DeleteAsync(key);
-            }
-        }
-
-
         _context.AuditLogs.Add(new AuditLog
         {
             Id = Guid.NewGuid(),
-            TenantId = _tenant.TenantId,
+            TenantId = tenantId,
             UserId = performedByUserId,
-            EntityName = user.Role, // Admin / Staff
-            ActionType = "user_deleted",
-            EntityId = user.Id.ToString(),
+            EntityName = businessUser.Role,
+            ActionType = "staff_deleted",
+            EntityId = userId.ToString(),
             NewValues = user.FullName ?? user.Email,
             PerformedBy = performedByLabel,
             CreatedAt = DateTime.UtcNow
         });
 
-        //  4. מציאת Clients של המשתמש לפי appointments
-        var clientIds = await _context.Appointments
-           // .IgnoreQueryFilters()
-            .Where(a => a.CreatedByUserId == user.Id)
-            .Select(a => a.ClientId)
-            .Distinct()
-            .ToListAsync();
-
-        //  5. מחיקת תמונות טיפולים של אותם Clients
-        var photos = await _context.ClientTreatmentPhotos
-          //  .IgnoreQueryFilters()
-            .Where(p => clientIds.Contains(p.ClientId))
-            .ToListAsync();
-
-        foreach (var photo in photos)
-        {
-            if (!string.IsNullOrEmpty(photo.BeforeImageUrl))
-            {
-                if (Uri.TryCreate(photo.BeforeImageUrl, UriKind.Absolute, out var beforeUri))
-                {
-                    var key = beforeUri.AbsolutePath.TrimStart('/');
-                    await _fileStorage.DeleteAsync(key);
-                }
-            }
-
-            if (!string.IsNullOrEmpty(photo.AfterImageUrl))
-            {
-                if (Uri.TryCreate(photo.AfterImageUrl, UriKind.Absolute, out var afterUri))
-                {
-                    var key = afterUri.AbsolutePath.TrimStart('/');
-                    await _fileStorage.DeleteAsync(key);
-                }
-            }
-        }
-
-        _context.ClientTreatmentPhotos.RemoveRange(photos);
-
-        _context.Users.Remove(user);
+        _context.BusinessUsers.Remove(businessUser);
         await _context.SaveChangesAsync();
 
         return NoContent();
