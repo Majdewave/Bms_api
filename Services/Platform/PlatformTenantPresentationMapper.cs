@@ -12,6 +12,7 @@ internal static class PlatformTenantPresentationMapper
             PlanType.Basic => "Starter",
             PlanType.Pro => "Growth",
             PlanType.Enterprise => "Enterprise",
+            PlanType.USImaging => "US Imaging",
             PlanType.Trial => "Starter",
             _ => "Starter"
         };

@@ -52,19 +52,32 @@ public sealed class ClientaCustomerEmailTemplatesTests
     }
 
     [DataTestMethod]
-    [DataRow(PlanType.Basic)]
-    [DataRow(PlanType.Pro)]
-    [DataRow(PlanType.Enterprise)]
-    public void SubscriptionActivationUsesTheActualPlanName(PlanType plan)
+    [DataRow(PlanType.Basic, "Basic")]
+    [DataRow(PlanType.Pro, "Pro")]
+    [DataRow(PlanType.Enterprise, "Enterprise")]
+    [DataRow(PlanType.USImaging, "US Imaging")]
+    public void SubscriptionActivationUsesTheActualPlanName(PlanType plan, string expectedPlanName)
     {
         var content = ClientaCustomerEmailTemplates.BuildSubscriptionActivated(
             "en",
             plan,
             "https://clienta.example.test/billing");
 
-        StringAssert.Contains(content.Subject, plan.ToString());
-        StringAssert.Contains(content.HtmlBody, plan.ToString());
+        StringAssert.Contains(content.Subject, expectedPlanName);
+        StringAssert.Contains(content.HtmlBody, expectedPlanName);
         Assert.IsFalse(content.Subject.Contains("upgraded", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [TestMethod]
+    public void SubscriptionEndedIncludesUSImagingPlanName()
+    {
+        var content = ClientaCustomerEmailTemplates.BuildSubscriptionEnded(
+            "en",
+            PlanType.USImaging,
+            DateTime.UtcNow,
+            "https://clienta.example.test/billing");
+
+        StringAssert.Contains(content.HtmlBody, "US Imaging");
     }
 
     [DataTestMethod]

@@ -19,7 +19,9 @@ public sealed class StripeScheduledPlanChangeTests
     private const string WebhookSecret = "whsec_test_scheduled_plan_change";
     private const string ClinicBasicPrice = "price_1UX7WT3A6zs3LHbOnI6cDKNQ";
     private const string ClinicEnterprisePrice = "price_clinic_enterprise_test";
+    private const string ClinicLegacyEnterprisePrice = "price_clinic_enterprise_legacy_test";
     private const string ClinicProPrice = "price_clinic_pro_test";
+    private const string ClinicUSImagingPrice = "price_clinic_us_imaging_test";
 
     [TestMethod]
     public async Task ClinicBasicToEnterprise_UpdatesExistingSubscriptionImmediatelyWithProration()
@@ -46,6 +48,49 @@ public sealed class StripeScheduledPlanChangeTests
         Assert.IsNull(fixture.Tenant.ScheduledPlan);
         Assert.IsNull(fixture.Tenant.ScheduledPlanChangeAt);
         Assert.AreEqual(0, fixture.Gateway.CreateScheduleCount);
+    }
+
+    [TestMethod]
+    public async Task ClinicUSImagingToEnterprise_UsesConfiguredCurrentEnterprisePriceImmediately()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Clinic,
+            PlanType.USImaging,
+            ClinicUSImagingPrice,
+            ClinicBasicPrice,
+            ClinicEnterprisePrice,
+            ClinicProPrice,
+            ClinicUSImagingPrice);
+
+        await fixture.Service.ChangePlanAsync(fixture.Tenant.Id, PlanType.Enterprise, BillingCycle.Monthly);
+
+        Assert.AreEqual(ClinicEnterprisePrice, fixture.Gateway.SubscriptionUpdateOptions?.Items.Single().Price);
+        Assert.AreEqual(PlanType.Enterprise, fixture.Tenant.Plan);
+        Assert.AreEqual(0, fixture.Gateway.CreateScheduleCount);
+    }
+
+    [TestMethod]
+    public async Task ClinicEnterpriseToUSImaging_SchedulesTheUSImagingPriceAtTheBillingBoundary()
+    {
+        var boundary = new DateTime(2026, 12, 17, 8, 30, 0, DateTimeKind.Utc);
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Clinic,
+            PlanType.Enterprise,
+            ClinicEnterprisePrice,
+            ClinicBasicPrice,
+            ClinicEnterprisePrice,
+            ClinicProPrice,
+            ClinicUSImagingPrice);
+        fixture.Gateway.Subscription = CreateSubscription("sub_existing", ClinicEnterprisePrice, boundary);
+        fixture.Gateway.Subscription.ScheduleId = "sched_existing";
+        fixture.Gateway.Schedule = CreateSchedule("sched_existing", ClinicEnterprisePrice, boundary);
+
+        await fixture.Service.ChangePlanAsync(fixture.Tenant.Id, PlanType.USImaging, BillingCycle.Monthly);
+
+        Assert.AreEqual(PlanType.Enterprise, fixture.Tenant.Plan);
+        Assert.AreEqual(PlanType.USImaging, fixture.Tenant.ScheduledPlan);
+        Assert.AreEqual(boundary, fixture.Tenant.ScheduledPlanChangeAt);
+        Assert.AreEqual(ClinicUSImagingPrice, fixture.Gateway.ScheduleUpdateOptions?.Phases[1].Items.Single().Price);
     }
 
     [DataTestMethod]
@@ -188,6 +233,60 @@ public sealed class StripeScheduledPlanChangeTests
         Assert.IsNull(fixture.Tenant.ScheduledPlan);
         Assert.IsNull(fixture.Tenant.ScheduledPlanChangeAt);
         Assert.AreEqual(1, await fixture.Db.ProcessedStripeEvents.CountAsync());
+    }
+
+    [TestMethod]
+    public async Task ExistingEnterpriseSubscriptionWithLegacyPrice_IsNotRepricedBySubscriptionWebhook()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Clinic,
+            PlanType.Enterprise,
+            ClinicLegacyEnterprisePrice,
+            ClinicBasicPrice,
+            ClinicEnterprisePrice,
+            ClinicProPrice,
+            ClinicUSImagingPrice,
+            ClinicLegacyEnterprisePrice);
+        fixture.Tenant.SubscriptionStatus = SubscriptionStatus.Active;
+        fixture.Gateway.Subscription = CreateSubscription("sub_existing", ClinicLegacyEnterprisePrice, DateTime.UtcNow.AddDays(20));
+        await fixture.Db.SaveChangesAsync();
+
+        await fixture.SendWebhookAsync(
+            "customer.subscription.updated",
+            "evt_legacy_enterprise_price",
+            SubscriptionWebhookObject("sub_existing", ClinicLegacyEnterprisePrice));
+
+        Assert.AreEqual(PlanType.Enterprise, fixture.Tenant.Plan);
+        Assert.AreEqual(ClinicLegacyEnterprisePrice, fixture.Gateway.Subscription.Items.Data.Single().Price.Id);
+        Assert.AreEqual(0, fixture.Gateway.GetSubscriptionCount);
+        Assert.AreEqual(0, fixture.Gateway.SubscriptionUpdateCount);
+    }
+
+    [TestMethod]
+    public async Task ScheduledEnterprisePlanAcceptsConfiguredLegacyPriceAfterStripeTransition()
+    {
+        await using var fixture = await Fixture.CreateAsync(
+            TenantProductType.Clinic,
+            PlanType.USImaging,
+            ClinicUSImagingPrice,
+            ClinicBasicPrice,
+            ClinicEnterprisePrice,
+            ClinicProPrice,
+            ClinicUSImagingPrice,
+            ClinicLegacyEnterprisePrice);
+        fixture.Tenant.ScheduledPlan = PlanType.Enterprise;
+        fixture.Tenant.ScheduledPlanChangeAt = DateTime.UtcNow.AddDays(-1);
+        fixture.Gateway.Subscription = CreateSubscription("sub_existing", ClinicLegacyEnterprisePrice, DateTime.UtcNow.AddDays(20));
+        await fixture.Db.SaveChangesAsync();
+
+        await fixture.SendWebhookAsync(
+            "customer.subscription.updated",
+            "evt_legacy_enterprise_transition",
+            SubscriptionWebhookObject("sub_existing", ClinicLegacyEnterprisePrice));
+
+        Assert.AreEqual(PlanType.Enterprise, fixture.Tenant.Plan);
+        Assert.IsNull(fixture.Tenant.ScheduledPlan);
+        Assert.IsNull(fixture.Tenant.ScheduledPlanChangeAt);
     }
 
     [TestMethod]
@@ -436,7 +535,9 @@ public sealed class StripeScheduledPlanChangeTests
             string currentPriceId,
             string? clinicBasicPrice,
             string? clinicEnterprisePrice = null,
-            string? clinicProPrice = null)
+            string? clinicProPrice = null,
+            string? clinicUSImagingPrice = null,
+            string? clinicLegacyEnterprisePrice = null)
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
@@ -467,7 +568,9 @@ public sealed class StripeScheduledPlanChangeTests
                 ["Stripe:WebhookSecret"] = WebhookSecret,
                 ["Stripe:Clinic:BasicMonthlyPriceId"] = clinicBasicPrice,
                 ["Stripe:Clinic:EnterpriseMonthlyPriceId"] = clinicEnterprisePrice,
+                ["Stripe:Clinic:EnterpriseLegacyMonthlyPriceIds:0"] = clinicLegacyEnterprisePrice,
                 ["Stripe:Clinic:ProMonthlyPriceId"] = clinicProPrice,
+                ["Stripe:Clinic:USImagingMonthlyPriceId"] = clinicUSImagingPrice,
                 ["Stripe:BasicMonthlyPriceId"] = "price_business_basic_test",
                 ["Stripe:ProMonthlyPriceId"] = "price_business_pro_test",
                 ["Stripe:ProYearlyPriceId"] = "price_business_pro_yearly_test"

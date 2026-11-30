@@ -39,8 +39,8 @@ public class StripeService : IStripeService
 
     /// <summary>
     /// Change existing subscription plan
-    /// - UPGRADE (Basic→Pro or Monthly→Yearly): Immediate with proration
-    /// - DOWNGRADE (Pro→Basic or Yearly→Monthly): Scheduled at period end
+    /// - UPGRADE (higher-ranked plan or Monthly→Yearly): Immediate with proration
+    /// - DOWNGRADE (lower-ranked plan or Yearly→Monthly): Scheduled at period end
     /// </summary>
     public async Task ChangePlanAsync(Guid tenantId, PlanType newPlan, BillingCycle newCycle)
     {
@@ -69,7 +69,12 @@ public class StripeService : IStripeService
             throw new InvalidOperationException("Subscription not found in Stripe");
 
         // Determine if this is an upgrade or downgrade
-        bool isUpgrade = IsUpgrade(tenant.Plan, tenant.BillingCycle, newPlan, newCycle);
+        bool isUpgrade = SubscriptionPlanOrdering.IsUpgrade(
+            tenant.ProductType,
+            tenant.Plan,
+            tenant.BillingCycle,
+            newPlan,
+            newCycle);
 
         SubscriptionUpdateOptions updateOptions;
 
@@ -268,27 +273,6 @@ public class StripeService : IStripeService
         source == null || source.Count == 0
             ? null
             : new Dictionary<string, string>(source);
-
-    /// <summary>
-    /// Determine if a plan change is an upgrade or downgrade
-    /// Upgrade: Basic→Pro, Monthly→Yearly
-    /// Downgrade: Pro→Basic, Yearly→Monthly
-    /// </summary>
-    private bool IsUpgrade(PlanType currentPlan, BillingCycle currentCycle, PlanType newPlan, BillingCycle newCycle)
-    {
-        // Plan tier change
-        if (currentPlan != newPlan)
-        {
-            // Basic(1) → Pro(2) = Upgrade
-            // Pro(2) → Basic(1) = Downgrade
-            return newPlan > currentPlan;
-        }
-
-        // Same plan, billing cycle change
-        // Monthly(0) → Yearly(1) = Upgrade
-        // Yearly(1) → Monthly(0) = Downgrade
-        return newCycle > currentCycle;
-    }
 
     public async Task<string> CreateCheckoutSessionAsync(Guid tenantId, PlanType planType, BillingCycle billingCycle)
     {
@@ -677,10 +661,10 @@ public class StripeService : IStripeService
         if (!tenant.ScheduledPlan.HasValue)
             return;
 
-        string targetPriceId;
+        IReadOnlyList<string> compatiblePriceIds;
         try
         {
-            targetPriceId = StripePlanResolver.GetPriceId(
+            compatiblePriceIds = StripePlanResolver.GetCompatiblePriceIds(
                 _configuration,
                 tenant.ProductType,
                 tenant.ScheduledPlan.Value,
@@ -693,7 +677,8 @@ public class StripeService : IStripeService
         }
 
         var targetPriceIsActive = subscription.Items?.Data?.Any(item =>
-            string.Equals(item.Price?.Id, targetPriceId, StringComparison.Ordinal)) == true;
+            item.Price?.Id != null &&
+            compatiblePriceIds.Contains(item.Price.Id, StringComparer.Ordinal)) == true;
         if (!targetPriceIsActive)
             return;
 

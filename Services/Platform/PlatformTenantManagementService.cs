@@ -481,10 +481,11 @@ public class PlatformTenantManagementService : IPlatformTenantManagementService
             "starter" => PlanType.Basic,
             "growth" => PlanType.Pro,
             "enterprise" => PlanType.Enterprise,
+            "us imaging" => PlanType.USImaging,
             _ => default
         };
 
-        return value is PlanType.Basic or PlanType.Pro or PlanType.Enterprise;
+        return value is PlanType.Basic or PlanType.Pro or PlanType.Enterprise or PlanType.USImaging;
     }
 
     private static bool TryParseStatusFilter(string? status, out string normalized)

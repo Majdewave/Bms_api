@@ -17,6 +17,22 @@ namespace Clienta.Api.IntegrationTests;
 [TestClass]
 public class BusinessCapabilityEntitlementTests
 {
+    [TestMethod]
+    public void USImagingPlanDefinition_MatchesEnterpriseLimitsAndFeatures()
+    {
+        var provider = new PlanProvider();
+        var enterprise = provider.GetPlan(PlanType.Enterprise);
+        var usImaging = provider.GetPlan(PlanType.USImaging);
+
+        Assert.AreEqual(enterprise.UserLimit, usImaging.UserLimit);
+        Assert.AreEqual(enterprise.MessageLimit, usImaging.MessageLimit);
+        Assert.AreEqual(enterprise.AllowCustomBranding, usImaging.AllowCustomBranding);
+        Assert.AreEqual(enterprise.EmailAutomation, usImaging.EmailAutomation);
+        Assert.AreEqual(enterprise.Priority, usImaging.Priority);
+        Assert.AreEqual(enterprise.Support, usImaging.Support);
+        Assert.AreEqual(PlanType.USImaging, usImaging.Plan);
+    }
+
     [DataTestMethod]
     [DataRow(TenantProductType.Business, PlanType.Trial, true)]
     [DataRow(TenantProductType.Business, PlanType.Basic, true)]
@@ -101,6 +117,14 @@ public class BusinessCapabilityEntitlementTests
             PlanType.Trial, SubscriptionStatus.Active, now.AddDays(1), null, false, now));
         Assert.IsTrue(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
             PlanType.Enterprise, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsTrue(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
+            PlanType.USImaging, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
+            PlanType.USImaging, SubscriptionStatus.PastDue, null, null, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
+            PlanType.USImaging, SubscriptionStatus.Active, null, now, false, now));
+        Assert.IsFalse(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
+            PlanType.USImaging, SubscriptionStatus.Active, null, null, true, now));
         Assert.IsFalse(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
             PlanType.Enterprise, SubscriptionStatus.PastDue, null, null, false, now));
         Assert.IsFalse(BusinessPlanEntitlement.HasActiveMedicalImagingEntitlement(
@@ -124,6 +148,8 @@ public class BusinessCapabilityEntitlementTests
             PlanType.Trial, SubscriptionStatus.Trialing, now, null, false, now));
         Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
             PlanType.Enterprise, SubscriptionStatus.Active, null, null, false, now));
+        Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
+            PlanType.USImaging, SubscriptionStatus.Active, null, null, false, now));
         Assert.IsTrue(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
             PlanType.Pro, SubscriptionStatus.Active, null, null, false, now));
         Assert.IsFalse(BusinessPlanEntitlement.HasActiveAttendanceEntitlement(
@@ -177,6 +203,7 @@ public class BusinessCapabilityEntitlementTests
     [DataRow(PlanType.Trial, SubscriptionStatus.Trialing)]
     [DataRow(PlanType.Pro, SubscriptionStatus.Active)]
     [DataRow(PlanType.Enterprise, SubscriptionStatus.Active)]
+    [DataRow(PlanType.USImaging, SubscriptionStatus.Active)]
     public async Task AttendanceFeature_EntitledPlansStillHonorToggle(
         PlanType plan,
         SubscriptionStatus status)
@@ -253,14 +280,15 @@ public class BusinessCapabilityEntitlementTests
     {
         var entitledPlans = new[]
         {
-            (Plan: PlanType.Trial, Status: SubscriptionStatus.Trialing, TrialEndsAt: (DateTime?)DateTime.UtcNow.AddDays(1)),
-            (Plan: PlanType.Enterprise, Status: SubscriptionStatus.Active, TrialEndsAt: (DateTime?)null),
+            (Product: (TenantProductType?)null, Plan: PlanType.Trial, Status: SubscriptionStatus.Trialing, TrialEndsAt: (DateTime?)DateTime.UtcNow.AddDays(1)),
+            (Product: (TenantProductType?)null, Plan: PlanType.Enterprise, Status: SubscriptionStatus.Active, TrialEndsAt: (DateTime?)null),
+            (Product: (TenantProductType?)TenantProductType.Clinic, Plan: PlanType.USImaging, Status: SubscriptionStatus.Active, TrialEndsAt: (DateTime?)null),
         };
 
         foreach (var plan in entitledPlans)
         {
             var (db, connection, tenantContext, tenantId) = await CreateTenantAsync(
-                null,
+                plan.Product,
                 plan.Plan,
                 quotesEnabled: false,
                 invoicesEnabled: false,

@@ -24,7 +24,7 @@ public static class BusinessPlanEntitlement
                 subscriptionStatus == SubscriptionStatus.Trialing &&
                 trialEndsAt.HasValue &&
                 trialEndsAt.Value > utcNow,
-            PlanType.Enterprise =>
+            PlanType.Enterprise or PlanType.USImaging =>
                 subscriptionStatus == SubscriptionStatus.Active &&
                 (!subscriptionEndsAt.HasValue || subscriptionEndsAt.Value > utcNow),
             _ => false
@@ -48,7 +48,7 @@ public static class BusinessPlanEntitlement
                 subscriptionStatus == SubscriptionStatus.Trialing &&
                 trialEndsAt.HasValue &&
                 trialEndsAt.Value > utcNow,
-            PlanType.Pro or PlanType.Enterprise =>
+            PlanType.Pro or PlanType.Enterprise or PlanType.USImaging =>
                 subscriptionStatus == SubscriptionStatus.Active &&
                 (!subscriptionEndsAt.HasValue || subscriptionEndsAt.Value > utcNow),
             _ => false

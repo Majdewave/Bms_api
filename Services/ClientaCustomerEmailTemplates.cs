@@ -96,7 +96,7 @@ public static class ClientaCustomerEmailTemplates
     public static ClientaEmailContent BuildSubscriptionActivated(string? language, PlanType plan, string billingUrl)
     {
         var lang = ResolveLanguage(language);
-        var planName = Escape(plan.ToString());
+        var planName = Escape(GetPlanName(plan));
 
         return lang switch
         {
@@ -168,8 +168,8 @@ public static class ClientaCustomerEmailTemplates
         string billingUrl)
     {
         var lang = ResolveLanguage(language);
-        var planName = plan is PlanType.Basic or PlanType.Pro or PlanType.Enterprise
-            ? plan.Value.ToString()
+        var planName = plan is PlanType.Basic or PlanType.Pro or PlanType.Enterprise or PlanType.USImaging
+            ? GetPlanName(plan.Value)
             : null;
         var date = endedAtUtc.HasValue ? FormatUtc(endedAtUtc.Value) : null;
 
@@ -270,6 +270,9 @@ public static class ClientaCustomerEmailTemplates
 
     private static string FormatUtc(DateTime value) =>
         DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("yyyy-MM-dd HH:mm", InvariantCulture);
+
+    private static string GetPlanName(PlanType plan) =>
+        plan == PlanType.USImaging ? "US Imaging" : plan.ToString();
 
     private static string Escape(string value) => WebUtility.HtmlEncode(value);
 }

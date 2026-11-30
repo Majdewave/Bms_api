@@ -15,6 +15,8 @@ public class StripePlanResolverTests
             ["Stripe:Clinic:BasicMonthlyPriceId"] = "test-clinic-basic-config-value",
             ["Stripe:Clinic:ProMonthlyPriceId"] = "test-clinic-pro-config-value",
             ["Stripe:Clinic:EnterpriseMonthlyPriceId"] = "test-clinic-enterprise-config-value",
+            ["Stripe:Clinic:EnterpriseLegacyMonthlyPriceIds:0"] = "test-clinic-enterprise-legacy-config-value",
+            ["Stripe:Clinic:USImagingMonthlyPriceId"] = "test-clinic-us-imaging-config-value",
             ["Stripe:BasicMonthlyPriceId"] = "test-generic-basic-config-value",
             ["Stripe:ProMonthlyPriceId"] = "test-generic-pro-config-value",
             ["Stripe:ProYearlyPriceId"] = "test-generic-pro-yearly-config-value"
@@ -50,6 +52,39 @@ public class StripePlanResolverTests
 
         Assert.AreEqual("test-clinic-enterprise-config-value", result);
         Assert.AreEqual("Enterprise", PlanType.Enterprise.ToString());
+    }
+
+    [TestMethod]
+    public void ClinicUSImagingMonthly_UsesItsOwnConfiguredPriceAndStablePlanIdentifier()
+    {
+        var configuration = CreateConfiguration();
+
+        var result = StripePlanResolver.GetPriceId(configuration, TenantProductType.Clinic, PlanType.USImaging, BillingCycle.Monthly);
+
+        Assert.AreEqual("test-clinic-us-imaging-config-value", result);
+        Assert.AreEqual(4, (int)PlanType.USImaging);
+    }
+
+    [TestMethod]
+    public void ClinicEnterpriseCompatiblePrices_KeepNewPriceForPurchasesAndAcceptLegacyPriceForScheduledActivation()
+    {
+        var configuration = CreateConfiguration();
+
+        var currentPrice = StripePlanResolver.GetPriceId(
+            configuration,
+            TenantProductType.Clinic,
+            PlanType.Enterprise,
+            BillingCycle.Monthly);
+        var compatiblePrices = StripePlanResolver.GetCompatiblePriceIds(
+            configuration,
+            TenantProductType.Clinic,
+            PlanType.Enterprise,
+            BillingCycle.Monthly);
+
+        Assert.AreEqual("test-clinic-enterprise-config-value", currentPrice);
+        CollectionAssert.AreEqual(
+            new[] { "test-clinic-enterprise-config-value", "test-clinic-enterprise-legacy-config-value" },
+            compatiblePrices.ToArray());
     }
 
     [TestMethod]
@@ -107,6 +142,27 @@ public class StripePlanResolverTests
 
         Assert.IsTrue(accepted);
         Assert.AreEqual(PlanType.Enterprise, plan);
+        Assert.AreEqual(BillingCycle.Monthly, cycle);
+    }
+
+    [TestMethod]
+    public void ClinicCheckoutWebhookMapping_ResolvesUSImagingForClinicTenant()
+    {
+        var metadata = new Dictionary<string, string>
+        {
+            ["product_type"] = "Clinic",
+            ["plan_type"] = "USImaging",
+            ["billing_cycle"] = "Monthly"
+        };
+
+        var accepted = StripePlanResolver.TryResolveClinicCheckout(
+            metadata,
+            TenantProductType.Clinic,
+            out var plan,
+            out var cycle);
+
+        Assert.IsTrue(accepted);
+        Assert.AreEqual(PlanType.USImaging, plan);
         Assert.AreEqual(BillingCycle.Monthly, cycle);
     }
 

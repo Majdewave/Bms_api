@@ -42,6 +42,44 @@ public sealed class BillingControllerClinicPlanTests
     }
 
     [TestMethod]
+    public async Task ClinicUSImagingToEnterprise_IsAnImmediateUpgradeDespiteEnumOrdering()
+    {
+        await using var fixture = await Fixture.CreateAsync(TenantProductType.Clinic, PlanType.USImaging);
+
+        var result = await fixture.Controller.ChangePlan(new ChangePlanRequest(PlanType.Enterprise, BillingCycle.Monthly));
+
+        Assert.IsInstanceOfType(result, typeof(OkObjectResult));
+        Assert.AreEqual(PlanType.Enterprise, fixture.StripeService.LastPlan);
+        Assert.AreEqual("upgrade", ReadProperty<string>(((OkObjectResult)result).Value!, "type"));
+        Assert.IsTrue(ReadProperty<bool>(((OkObjectResult)result).Value!, "effectiveImmediately"));
+    }
+
+    [TestMethod]
+    public async Task ClinicEnterpriseToUSImaging_IsScheduledAsADowngrade()
+    {
+        await using var fixture = await Fixture.CreateAsync(TenantProductType.Clinic, PlanType.Enterprise);
+
+        var result = await fixture.Controller.ChangePlan(new ChangePlanRequest(PlanType.USImaging, BillingCycle.Monthly));
+
+        Assert.IsInstanceOfType(result, typeof(OkObjectResult));
+        Assert.AreEqual(PlanType.USImaging, fixture.StripeService.LastPlan);
+        Assert.AreEqual("downgrade", ReadProperty<string>(((OkObjectResult)result).Value!, "type"));
+        Assert.IsFalse(ReadProperty<bool>(((OkObjectResult)result).Value!, "effectiveImmediately"));
+    }
+
+    [TestMethod]
+    public async Task NonClinicUSImagingSelection_IsRejectedWithoutCallingStripeService()
+    {
+        await using var fixture = await Fixture.CreateAsync(TenantProductType.Business, PlanType.Basic);
+
+        var result = await fixture.Controller.ChangePlan(new ChangePlanRequest(PlanType.USImaging, BillingCycle.Monthly));
+
+        Assert.IsInstanceOfType(result, typeof(BadRequestObjectResult));
+        StringAssert.Contains(ReadProperty<string>(((BadRequestObjectResult)result).Value!, "error"), "Clinic");
+        Assert.AreEqual(0, fixture.StripeService.ChangePlanCalls);
+    }
+
+    [TestMethod]
     public async Task ClinicProSelection_IsRejectedWithoutCallingStripeService()
     {
         await using var fixture = await Fixture.CreateAsync(TenantProductType.Clinic, PlanType.Basic);

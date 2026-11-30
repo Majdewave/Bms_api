@@ -46,7 +46,7 @@ public class PlanProvider : IPlanProvider
                 Support = "24/7 Priority"
             },
 
-            PlanType.Enterprise => new PlanDefinition
+            PlanType.Enterprise or PlanType.USImaging => new PlanDefinition
             {
                 Plan = plan,
                 UserLimit = -1, // Unlimited

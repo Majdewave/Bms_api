@@ -116,6 +116,22 @@ public class PlatformTenantsFilteringTests
         var payload = (PlatformTenantsListResponseDto)((OkObjectResult)result).Value!;
         CollectionAssert.AreEqual(new[] { fixture.OnTrialBusinessName }, payload.Items.Select(x => x.BusinessName).ToArray());
     }
+
+    [TestMethod]
+    public async Task GetTenants_Should_FilterAndDisplayUSImagingPlanName()
+    {
+        await using var fixture = await PlatformTenantsTestFixture.CreateAsync();
+        await using var master = fixture.CreateMasterContext();
+        await using var app = fixture.CreateAppContext();
+        var controller = fixture.CreateController(master, app);
+
+        var result = await controller.GetTenants(new PlatformTenantsQuery(Plan: "US Imaging"), CancellationToken.None);
+
+        var payload = (PlatformTenantsListResponseDto)((OkObjectResult)result).Value!;
+        var item = payload.Items.Single();
+        Assert.AreEqual(fixture.USImagingClinicName, item.BusinessName);
+        Assert.AreEqual("US Imaging", item.Plan);
+    }
 }
 
 internal sealed class PlatformTenantsTestFixture : IAsyncDisposable
@@ -136,6 +152,7 @@ internal sealed class PlatformTenantsTestFixture : IAsyncDisposable
     public string ActiveBusinessName { get; } = "Active Approved Business";
     public string PendingBusinessName { get; } = "Pending Business";
     public string SuspendedBusinessName { get; } = "Suspended Business";
+    public string USImagingClinicName { get; } = "US Imaging Clinic";
 
     public static async Task<PlatformTenantsTestFixture> CreateAsync()
     {
@@ -237,7 +254,19 @@ internal sealed class PlatformTenantsTestFixture : IAsyncDisposable
             LegalBusinessName = "Suspended Legal Name",
         };
 
-        context.Tenants.AddRange(onTrialTenant, expiredTenant, activeTenant, pendingTenant, suspendedTenant);
+        var usImagingClinic = new Tenant
+        {
+            Id = Guid.NewGuid(),
+            Name = USImagingClinicName,
+            Subdomain = $"us-imaging-{Guid.NewGuid():N}",
+            ProductType = TenantProductType.Clinic,
+            Plan = PlanType.USImaging,
+            SubscriptionStatus = SubscriptionStatus.Active,
+            CreatedAt = now.AddDays(-6),
+            LegalBusinessName = "US Imaging Clinic Legal Name",
+        };
+
+        context.Tenants.AddRange(onTrialTenant, expiredTenant, activeTenant, pendingTenant, suspendedTenant, usImagingClinic);
         await context.SaveChangesAsync();
 
         var users = new[]

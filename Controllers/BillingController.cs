@@ -233,9 +233,9 @@ public class BillingController : ControllerBase
                     return BadRequest(new { error = "Clinic Pro is Coming Soon and cannot be selected yet." });
                 }
 
-                if (request.NewPlan is not (PlanType.Basic or PlanType.Enterprise))
+                if (request.NewPlan is not (PlanType.Basic or PlanType.USImaging or PlanType.Enterprise))
                 {
-                    return BadRequest(new { error = "Clinic subscriptions currently support Basic and Enterprise only." });
+                    return BadRequest(new { error = "Clinic subscriptions currently support Basic, US Imaging, and Enterprise only." });
                 }
 
                 if (request.NewCycle != BillingCycle.Monthly)
@@ -243,9 +243,18 @@ public class BillingController : ControllerBase
                     return BadRequest(new { error = "Clinic subscriptions currently support Monthly billing only." });
                 }
             }
+            else if (request.NewPlan == PlanType.USImaging)
+            {
+                return BadRequest(new { error = "US Imaging is available for Clinic subscriptions only." });
+            }
 
             // Determine if this is an upgrade or downgrade
-            bool isUpgrade = IsUpgrade(tenant.Plan, tenant.BillingCycle, request.NewPlan, request.NewCycle);
+            bool isUpgrade = SubscriptionPlanOrdering.IsUpgrade(
+                tenant.ProductType,
+                tenant.Plan,
+                tenant.BillingCycle,
+                request.NewPlan,
+                request.NewCycle);
 
             await _stripeService.ChangePlanAsync(tenantId, request.NewPlan, request.NewCycle);
 
@@ -288,12 +297,6 @@ public class BillingController : ControllerBase
         }
     }
 
-    private bool IsUpgrade(PlanType currentPlan, BillingCycle currentCycle, PlanType newPlan, BillingCycle newCycle)
-    {
-        if (currentPlan != newPlan)
-            return newPlan > currentPlan;
-        return newCycle > currentCycle;
-    }
 }
 
 public record UpgradeRequest(PlanType PlanType, BillingCycle BillingCycle);
