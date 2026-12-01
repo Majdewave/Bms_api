@@ -1,10 +1,13 @@
+using Clienta.Api.Models;
+
 namespace Clienta.Api.DTOs;
 
 public record InterpretationReportDto(
     Guid Id,
     string Content,
     DateTime CreatedAt,
-    DateTime? UpdatedAt
+    DateTime? UpdatedAt,
+    InterpretationContentFormat ContentFormat = InterpretationContentFormat.PlainText
 );
 
 public record CreateInterpretationRequestRequest(Guid AssignedInterpreterId, Guid ImagingStudyId);

@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Clienta.Api.Entities;
+using Clienta.Api.Models;
 using Clienta.Api.Services;
 using Clienta.Api.Services.WhatsApp;
 using Microsoft.Extensions.Logging;
@@ -1106,6 +1107,12 @@ public class AppDbContext : DbContext
         modelBuilder.Entity<InterpretationReport>()
             .HasIndex(report => new { report.TenantId, report.UpdatedAt });
 
+        modelBuilder.Entity<InterpretationReport>()
+            .Property(report => report.ContentFormat)
+            .HasConversion<string>()
+            .HasMaxLength(16)
+            .HasDefaultValue(InterpretationContentFormat.PlainText);
+
         modelBuilder.Entity<InterpretationReportTemplate>()
             .Property(template => template.Name)
             .HasMaxLength(120);
@@ -1113,6 +1120,12 @@ public class AppDbContext : DbContext
         modelBuilder.Entity<InterpretationReportTemplate>()
             .Property(template => template.Modality)
             .HasMaxLength(16);
+
+        modelBuilder.Entity<InterpretationReportTemplate>()
+            .Property(template => template.ContentFormat)
+            .HasConversion<string>()
+            .HasMaxLength(16)
+            .HasDefaultValue(InterpretationContentFormat.PlainText);
 
         modelBuilder.Entity<InterpretationReportTemplate>()
             .HasOne(template => template.Tenant)

@@ -4,10 +4,12 @@ using Clienta.Api.Data;
 using Clienta.Api.DTOs;
 using Clienta.Api.Entities;
 using Clienta.Api.Filters;
+using Clienta.Api.Models;
 using Clienta.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Security.Claims;
 
@@ -22,8 +24,9 @@ public class InterpreterPortalController : ControllerBase
     private readonly ITenantContext _tenant;
     private readonly IAmazonS3 _s3Client;
     private readonly ILogger<InterpreterPortalController> _logger;
-    private readonly InterpretationPdfService _interpretationPdfService;
+    private readonly IInterpretationPdfService _interpretationPdfService;
     private readonly IInterpreterWorkSummaryService _interpreterWorkSummaryService;
+    private readonly IInterpreterViewerContextService? _interpreterViewerContextService;
     private readonly string _assetBucket;
 
     public InterpreterPortalController(
@@ -32,8 +35,9 @@ public class InterpreterPortalController : ControllerBase
         IAmazonS3 s3Client,
         ILogger<InterpreterPortalController> logger,
         IConfiguration configuration,
-        InterpretationPdfService interpretationPdfService,
-        IInterpreterWorkSummaryService interpreterWorkSummaryService)
+        IInterpretationPdfService interpretationPdfService,
+        IInterpreterWorkSummaryService interpreterWorkSummaryService,
+        IInterpreterViewerContextService? interpreterViewerContextService = null)
     {
         _context = context;
         _tenant = tenant;
@@ -41,6 +45,7 @@ public class InterpreterPortalController : ControllerBase
         _logger = logger;
         _interpretationPdfService = interpretationPdfService;
         _interpreterWorkSummaryService = interpreterWorkSummaryService;
+        _interpreterViewerContextService = interpreterViewerContextService;
         _assetBucket = configuration["AWS:BucketName"] ?? string.Empty;
     }
 
@@ -253,7 +258,8 @@ public class InterpreterPortalController : ControllerBase
                 template.Modality,
                 template.Content,
                 template.CreatedAt,
-                template.UpdatedAt))
+                template.UpdatedAt,
+                template.ContentFormat))
             .ToListAsync(cancellationToken);
 
         return Ok(templates);
@@ -299,6 +305,7 @@ public class InterpreterPortalController : ControllerBase
             Name = name,
             Modality = modality,
             Content = content,
+            ContentFormat = request.ContentFormat,
             IsActive = true,
             CreatedAt = now,
         };
@@ -332,6 +339,7 @@ public class InterpreterPortalController : ControllerBase
         template.Name = name;
         template.Modality = modality;
         template.Content = content;
+        template.ContentFormat = request.ContentFormat;
         template.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync(cancellationToken);
         return Ok(ToTemplateDto(template));
@@ -366,7 +374,8 @@ public class InterpreterPortalController : ControllerBase
         template.Modality,
         template.Content,
         template.CreatedAt,
-        template.UpdatedAt);
+        template.UpdatedAt,
+        template.ContentFormat);
 
     private static string? NormalizeTemplateModality(string? modality)
     {
@@ -388,10 +397,22 @@ public class InterpreterPortalController : ControllerBase
         name = request.Name?.Trim() ?? string.Empty;
         modality = NormalizeTemplateModality(request.Modality);
         content = request.Content ?? string.Empty;
-        return name.Length is > 0 and <= 120 &&
-               content.Trim().Length > 0 &&
-               content.Length <= 100000 &&
-               (modality == null || modality.Length <= 16);
+        if (name.Length is not (> 0 and <= 120) ||
+            content.Trim().Length == 0 ||
+            content.Length > 100000 ||
+            (modality != null && modality.Length > 16) ||
+            !Enum.IsDefined(typeof(InterpretationContentFormat), request.ContentFormat))
+        {
+            return false;
+        }
+
+        if (request.ContentFormat == InterpretationContentFormat.Html)
+        {
+            content = InterpretationHtmlSanitizer.Sanitize(content);
+            return content.Trim().Length > 0 && content.Length <= 100000;
+        }
+
+        return true;
     }
 
     [HttpGet]
@@ -478,7 +499,8 @@ public class InterpreterPortalController : ControllerBase
                         report.Id,
                         report.Content,
                         report.CreatedAt,
-                        report.UpdatedAt))
+                        report.UpdatedAt,
+                        report.ContentFormat))
                     .FirstOrDefault(),
 
                 HasFinalPdf = _context.InterpretationReportDocuments
@@ -524,6 +546,35 @@ public class InterpreterPortalController : ControllerBase
                     .ToList()))
             .ToListAsync(cancellationToken);
 
+        InterpreterViewerContextCreated? viewerContext = null;
+        if (_interpreterViewerContextService != null)
+        {
+            var instanceMetadata = await _context.ImagingInstances
+                .AsNoTracking()
+                .Where(instance =>
+                    instance.TenantId == _tenant.TenantId &&
+                    instance.ImagingStudyId == request.ImagingStudyId)
+                .Select(instance => new
+                {
+                    instance.Id,
+                    instance.StorageStatus,
+                    instance.S3Bucket,
+                    instance.S3Key
+                })
+                .ToListAsync(cancellationToken);
+
+            viewerContext = _interpreterViewerContextService.Create(
+                _tenant.TenantId,
+                userId,
+                requestId,
+                request.ImagingStudyId,
+                instanceMetadata.Select(instance => new InterpreterViewerInstanceMetadata(
+                    instance.Id,
+                    instance.StorageStatus,
+                    instance.S3Bucket,
+                    instance.S3Key)));
+        }
+
         return Ok(new InterpreterCaseDto(
             request.RequestId,
             request.Status,
@@ -549,7 +600,9 @@ public class InterpreterPortalController : ControllerBase
             request.Referral,
             series,
             request.Report,
-            request.HasFinalPdf));
+            request.HasFinalPdf,
+            viewerContext?.ViewerSessionToken,
+            viewerContext?.ExpiresAt));
     }
 
     [HttpGet("{requestId:guid}/report/pdf")]
@@ -599,6 +652,9 @@ public class InterpreterPortalController : ControllerBase
         if (!TryGetInterpreter(out var userId))
             return Forbid();
 
+        if (!Enum.IsDefined(typeof(InterpretationContentFormat), request.ContentFormat))
+            return BadRequest("Unsupported content format.");
+
         var interpretationRequest = await _context.InterpretationRequests
             .Include(request => request.ImagingOrder)
                 .ThenInclude(order => order.Client)
@@ -642,15 +698,16 @@ public class InterpreterPortalController : ControllerBase
             });
         }
 
-
-        var now = DateTime.UtcNow;
-        var contentValue = request.Content ?? string.Empty;
-
         var report = await _context.InterpretationReports
             .FirstOrDefaultAsync(r =>
                 r.TenantId == _tenant.TenantId &&
                 r.InterpretationRequestId == interpretationRequest.Id,
                 cancellationToken);
+
+        var now = DateTime.UtcNow;
+        var contentValue = request.Content ?? string.Empty;
+        if (request.ContentFormat == InterpretationContentFormat.Html)
+            contentValue = InterpretationHtmlSanitizer.Sanitize(contentValue);
 
         if (report == null)
         {
@@ -660,6 +717,7 @@ public class InterpreterPortalController : ControllerBase
                 TenantId = _tenant.TenantId,
                 InterpretationRequestId = interpretationRequest.Id,
                 Content = contentValue,
+                ContentFormat = request.ContentFormat,
                 CreatedAt = now
             };
 
@@ -668,6 +726,7 @@ public class InterpreterPortalController : ControllerBase
         else
         {
             report.Content = contentValue;
+            report.ContentFormat = request.ContentFormat;
             report.UpdatedAt = now;
         }
 
@@ -688,7 +747,8 @@ public class InterpreterPortalController : ControllerBase
             report.Id,
             report.Content,
             report.CreatedAt,
-            report.UpdatedAt));
+            report.UpdatedAt,
+            report.ContentFormat));
     }
     [HttpPost("{requestId:guid}/complete")]
     [TypeFilter(typeof(RequireMedicalImagingEntitlementFilter))]
@@ -723,22 +783,20 @@ public class InterpreterPortalController : ControllerBase
                 !document.IsDeleted,
                 cancellationToken);
 
-        if (string.Equals(interpretationRequest.Status, InterpretationRequestStatuses.Completed, StringComparison.OrdinalIgnoreCase))
+        var wasAlreadyCompleted = string.Equals(
+            interpretationRequest.Status,
+            InterpretationRequestStatuses.Completed,
+            StringComparison.OrdinalIgnoreCase);
+        if (wasAlreadyCompleted && existingDocument != null)
         {
-            if (existingDocument == null)
-            {
-                _logger.LogError("Completed interpretation request {RequestId} has no active version 1 PDF document.", requestId);
-                return Conflict(new { error = "interpretation_document_missing" });
-            }
-
             return Ok(new
             {
                 requestId = interpretationRequest.Id,
                 status = interpretationRequest.Status,
                 startedAt = interpretationRequest.StartedAt,
                 completedAt = interpretationRequest.CompletedAt,
-                documentId = existingDocument.Id,
-                documentVersion = existingDocument.Version
+                documentId = existingDocument?.Id,
+                documentVersion = existingDocument?.Version
             });
         }
 
@@ -748,7 +806,34 @@ public class InterpreterPortalController : ControllerBase
                 r.InterpretationRequestId == interpretationRequest.Id,
                 cancellationToken);
 
-        if (report == null || string.IsNullOrWhiteSpace(report.Content))
+        if (report == null)
+        {
+            if (wasAlreadyCompleted)
+            {
+                _logger.LogError("Completed interpretation request {RequestId} has no report or active version 1 PDF document.", requestId);
+                return Conflict(new { error = "interpretation_document_missing" });
+            }
+
+            return BadRequest(new
+            {
+                error = "interpretation_content_required",
+                message = "Interpretation content is required before completion."
+            });
+        }
+
+        if (report.ContentFormat == InterpretationContentFormat.Html)
+        {
+            report.Content = InterpretationHtmlSanitizer.Sanitize(report.Content);
+            if (!InterpretationHtmlSanitizer.HasMeaningfulText(report.Content))
+            {
+                return BadRequest(new
+                {
+                    error = "interpretation_content_required",
+                    message = "Interpretation content is required before completion."
+                });
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(report.Content))
         {
             return BadRequest(new
             {
@@ -758,7 +843,8 @@ public class InterpreterPortalController : ControllerBase
         }
 
         var now = DateTime.UtcNow;
-        interpretationRequest.CompletedAt ??= now;
+        var previousCompletedAt = interpretationRequest.CompletedAt;
+
         var interpreter = await FindCurrentInterpreterUserAsync(userId, track: false, cancellationToken);
         var tenant = await _context.Tenants
             .Include(currentTenant => currentTenant.OwnerUser)
@@ -766,6 +852,9 @@ public class InterpreterPortalController : ControllerBase
 
         if (interpreter == null || tenant == null)
             return NotFound();
+
+        if (!wasAlreadyCompleted)
+            interpretationRequest.CompletedAt ??= now;
 
         InterpretationPdfResult generatedPdf;
         try
@@ -781,6 +870,9 @@ public class InterpreterPortalController : ControllerBase
         }
         catch (Exception exception)
         {
+            if (!wasAlreadyCompleted)
+                interpretationRequest.CompletedAt = previousCompletedAt;
+
             _logger.LogError(exception, "Failed generating interpretation PDF for request {RequestId}.", requestId);
             return StatusCode(StatusCodes.Status500InternalServerError, new { error = "interpretation_pdf_generation_failed" });
         }
@@ -800,16 +892,19 @@ public class InterpreterPortalController : ControllerBase
             CreatedAt = now,
             CreatedByUserId = userId
         };
-
         _context.InterpretationReportDocuments.Add(document);
-        interpretationRequest.Status = InterpretationRequestStatuses.Completed;
-        interpretationRequest.StartedAt ??= now;
-        interpretationRequest.UpdatedAt = now;
 
-        await _interpreterWorkSummaryService.AddCompletedWorkItemAsync(
-            interpretationRequest,
-            interpretationRequest.CompletedAt.Value,
-            cancellationToken);
+        if (!wasAlreadyCompleted)
+        {
+            interpretationRequest.Status = InterpretationRequestStatuses.Completed;
+            interpretationRequest.StartedAt ??= now;
+            interpretationRequest.UpdatedAt = now;
+
+            await _interpreterWorkSummaryService.AddCompletedWorkItemAsync(
+                interpretationRequest,
+                interpretationRequest.CompletedAt!.Value,
+                cancellationToken);
+        }
 
         await _context.SaveChangesAsync(cancellationToken);
 
@@ -819,8 +914,8 @@ public class InterpreterPortalController : ControllerBase
             status = interpretationRequest.Status,
             startedAt = interpretationRequest.StartedAt,
             completedAt = interpretationRequest.CompletedAt,
-            documentId = document.Id,
-            documentVersion = document.Version
+            documentId = document?.Id,
+            documentVersion = document?.Version
         });
     }
 
@@ -865,68 +960,166 @@ public class InterpreterPortalController : ControllerBase
             referral.OriginalFileName);
     }
     [HttpGet("{requestId:guid}/instances/{instanceId:guid}/file")]
-    [TypeFilter(typeof(RequireMedicalImagingEntitlementFilter))]
+    [TypeFilter(typeof(RequireInterpreterViewerContextOrMedicalImagingFilter))]
     public async Task<IActionResult> GetInstanceFile(
         Guid requestId,
         Guid instanceId,
         CancellationToken cancellationToken)
     {
-        if (!TryGetInterpreter(out var userId))
-            return Forbid();
-
-        var assignedStudyId = await AssignedRequests(userId)
-            .Where(r => r.Id == requestId)
-            .Select(r => (Guid?)r.ImagingStudyId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        if (!assignedStudyId.HasValue)
-            return NotFound();
-
-        var instance = await _context.ImagingInstances
-            .AsNoTracking()
-            .FirstOrDefaultAsync(i =>
-                i.TenantId == _tenant.TenantId &&
-                i.Id == instanceId &&
-                i.ImagingStudyId == assignedStudyId.Value,
-                cancellationToken);
-
-        if (instance == null)
-            return NotFound();
-
-        if (!string.Equals(
-                instance.StorageStatus,
-                ImagingStudyStorageStatuses.LocalAndS3,
-                StringComparison.Ordinal))
-        {
-            return Conflict(new
-            {
-                error = "imaging_instance_not_available",
-                message = "Imaging instance is not yet available for secure retrieval."
-            });
-        }
-
-        if (string.IsNullOrWhiteSpace(instance.S3Bucket) ||
-            string.IsNullOrWhiteSpace(instance.S3Key))
-        {
-            return Conflict(new
-            {
-                error = "imaging_instance_s3_metadata_missing",
-                message = "Imaging instance does not have S3 metadata yet."
-            });
-        }
-
-        var bucket = instance.S3Bucket.Trim();
-        var key = instance.S3Key.Trim();
+        var controllerStopwatch = Stopwatch.StartNew();
+        long? requestLookupMs = null;
+        long? instanceLookupMs = null;
+        long? validationPreparationMs = null;
+        long? s3GetObjectMs = null;
+        Stopwatch? preparationStopwatch = null;
+        var outcome = "failed";
+        var viewerLookup = InterpreterViewerContextHttpContext.GetLookup(HttpContext);
+        var viewerContextHit = InterpreterViewerContextHttpContext.TryGetValidatedContext(
+            HttpContext,
+            out var viewerContext);
+        var viewerContextLookupMs = viewerLookup?.LookupMs ?? 0;
 
         try
         {
-            var response = await _s3Client.GetObjectAsync(
-                new GetObjectRequest
+            if (!TryGetInterpreter(out var userId))
+            {
+                outcome = "forbidden";
+                return Forbid();
+            }
+
+            string? storageStatus;
+            string? s3Bucket;
+            string? s3Key;
+            if (viewerContextHit)
+            {
+                requestLookupMs = 0;
+                instanceLookupMs = 0;
+                if (viewerContext.TenantId != _tenant.TenantId ||
+                    viewerContext.UserId != userId ||
+                    viewerContext.InterpretationRequestId != requestId ||
+                    !viewerContext.Instances.TryGetValue(instanceId, out var cachedInstance))
                 {
-                    BucketName = bucket,
-                    Key = key
-                },
-                cancellationToken);
+                    outcome = "viewer-context-instance-not-found";
+                    return NotFound();
+                }
+
+                storageStatus = cachedInstance.StorageStatus;
+                s3Bucket = cachedInstance.S3Bucket;
+                s3Key = cachedInstance.S3Key;
+            }
+            else
+            {
+                var requestLookupStopwatch = Stopwatch.StartNew();
+                Guid? assignedStudyId;
+                try
+                {
+                    assignedStudyId = await AssignedRequests(userId)
+                        .Where(r => r.Id == requestId)
+                        .Select(r => (Guid?)r.ImagingStudyId)
+                        .FirstOrDefaultAsync(cancellationToken);
+                }
+                finally
+                {
+                    requestLookupMs = requestLookupStopwatch.ElapsedMilliseconds;
+                }
+
+                if (!assignedStudyId.HasValue)
+                {
+                    outcome = "request-not-found";
+                    return NotFound();
+                }
+
+                var instanceLookupStopwatch = Stopwatch.StartNew();
+                ImagingInstance? instance;
+                try
+                {
+                    instance = await _context.ImagingInstances
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(i =>
+                            i.TenantId == _tenant.TenantId &&
+                            i.Id == instanceId &&
+                            i.ImagingStudyId == assignedStudyId.Value,
+                            cancellationToken);
+                }
+                finally
+                {
+                    instanceLookupMs = instanceLookupStopwatch.ElapsedMilliseconds;
+                }
+
+                if (instance == null)
+                {
+                    outcome = "instance-not-found";
+                    return NotFound();
+                }
+
+                storageStatus = instance.StorageStatus;
+                s3Bucket = instance.S3Bucket;
+                s3Key = instance.S3Key;
+            }
+
+            preparationStopwatch = Stopwatch.StartNew();
+            if (!string.Equals(
+                    storageStatus,
+                    ImagingStudyStorageStatuses.LocalAndS3,
+                    StringComparison.Ordinal))
+            {
+                outcome = "storage-unavailable";
+                return Conflict(new
+                {
+                    error = "imaging_instance_not_available",
+                    message = "Imaging instance is not yet available for secure retrieval."
+                });
+            }
+
+            if (string.IsNullOrWhiteSpace(s3Bucket) ||
+                string.IsNullOrWhiteSpace(s3Key))
+            {
+                outcome = "s3-metadata-missing";
+                return Conflict(new
+                {
+                    error = "imaging_instance_s3_metadata_missing",
+                    message = "Imaging instance does not have S3 metadata yet."
+                });
+            }
+
+            var bucket = s3Bucket.Trim();
+            var key = s3Key.Trim();
+            var getObjectRequest = new GetObjectRequest
+            {
+                BucketName = bucket,
+                Key = key
+            };
+            validationPreparationMs = preparationStopwatch.ElapsedMilliseconds;
+
+            var s3Stopwatch = Stopwatch.StartNew();
+            GetObjectResponse response;
+            try
+            {
+                response = await _s3Client.GetObjectAsync(
+                    getObjectRequest,
+                    cancellationToken);
+            }
+            catch (AmazonS3Exception ex)
+            {
+                outcome = "s3-error";
+                _logger.LogError(
+                    ex,
+                    "Interpreter S3 read failed for request {RequestId}, instance {InstanceId}.",
+                    requestId,
+                    instanceId);
+
+                return StatusCode(
+                    StatusCodes.Status502BadGateway,
+                    new
+                    {
+                        error = "s3_read_failed",
+                        message = "Unable to retrieve the imaging file from storage."
+                    });
+            }
+            finally
+            {
+                s3GetObjectMs = s3Stopwatch.ElapsedMilliseconds;
+            }
 
             var contentType =
                 response.Headers.ContentType ??
@@ -934,28 +1127,29 @@ public class InterpreterPortalController : ControllerBase
 
             var fileName =
                 Path.GetFileName(key) ??
-                $"instance-{instance.Id}.dcm";
+                $"instance-{instanceId}.dcm";
 
+            outcome = "success";
             return File(
                 response.ResponseStream,
                 contentType,
                 fileName);
         }
-        catch (AmazonS3Exception ex)
+        finally
         {
-            _logger.LogError(
-                ex,
-                "Interpreter S3 read failed for request {RequestId}, instance {InstanceId}.",
+            validationPreparationMs ??= preparationStopwatch?.ElapsedMilliseconds;
+            _logger.LogInformation(
+                "[DICOM-PERF] RequestId={RequestId} InstanceId={InstanceId} ViewerContextHit={ViewerContextHit} ViewerContextLookupMs={ViewerContextLookupMs} RequestLookupMs={RequestLookupMs} InstanceLookupMs={InstanceLookupMs} ValidationPreparationMs={ValidationPreparationMs} S3GetObjectMs={S3GetObjectMs} ControllerBeforeStreamMs={ControllerBeforeStreamMs} Outcome={Outcome}",
                 requestId,
-                instanceId);
-
-            return StatusCode(
-                StatusCodes.Status502BadGateway,
-                new
-                {
-                    error = "s3_read_failed",
-                    message = "Unable to retrieve the imaging file from storage."
-                });
+                instanceId,
+                viewerContextHit,
+                viewerContextLookupMs,
+                requestLookupMs,
+                instanceLookupMs,
+                validationPreparationMs,
+                s3GetObjectMs,
+                controllerStopwatch.ElapsedMilliseconds,
+                outcome);
         }
     }
 

@@ -1,4 +1,5 @@
 ﻿using System.ComponentModel.DataAnnotations;
+using Clienta.Api.Models;
 
 namespace Clienta.Api.Entities;
 
@@ -15,6 +16,8 @@ public class InterpretationReport : ITenantEntity
 
     [Required]
     public string Content { get; set; } = string.Empty;
+
+    public InterpretationContentFormat ContentFormat { get; set; } = InterpretationContentFormat.PlainText;
 
     [Required]
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

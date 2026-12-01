@@ -5,12 +5,15 @@ using Clienta.Api.Data;
 using Clienta.Api.DTOs;
 using Clienta.Api.Entities;
 using Clienta.Api.Filters;
+using Clienta.Api.Middleware;
 using Clienta.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.Claims;
 using System.Text.Json;
 
 namespace Clienta.Api.Controllers;
@@ -31,6 +34,7 @@ public class ImagingStudiesController : ControllerBase
     private readonly ILogger<ImagingStudiesController> _logger;
     private readonly IImagingMediaExportService _mediaExportService;
     private readonly ITechnicianWorkSummaryService _technicianWorkSummaryService;
+    private readonly IInterpreterViewerContextService? _viewerContextService;
 
     public ImagingStudiesController(
         AppDbContext db,
@@ -39,7 +43,8 @@ public class ImagingStudiesController : ControllerBase
         IConfiguration configuration,
         ILogger<ImagingStudiesController> logger,
         IImagingMediaExportService mediaExportService,
-        ITechnicianWorkSummaryService technicianWorkSummaryService)
+        ITechnicianWorkSummaryService technicianWorkSummaryService,
+        IInterpreterViewerContextService? viewerContextService = null)
     {
         _db = db;
         _tenantContext = tenantContext;
@@ -48,6 +53,7 @@ public class ImagingStudiesController : ControllerBase
         _logger = logger;
         _mediaExportService = mediaExportService;
         _technicianWorkSummaryService = technicianWorkSummaryService;
+        _viewerContextService = viewerContextService;
     }
 
     [HttpGet("/api/clients/{clientId:guid}/imaging/studies")]
@@ -187,6 +193,16 @@ public class ImagingStudiesController : ControllerBase
             .ThenBy(i => i.CreatedAt)
             .ToListAsync(cancellationToken);
 
+        ClientViewerContextCreated? viewerContext = null;
+        if (_viewerContextService != null &&
+            Guid.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId))
+        {
+            viewerContext = _viewerContextService.CreateClientViewerContext(
+                _tenantContext.TenantId,
+                userId,
+                study.Id);
+        }
+
         var response = new
         {
             Id = study.Id,
@@ -198,6 +214,8 @@ public class ImagingStudiesController : ControllerBase
             ReceivedAt = study.ReceivedAt,
             StorageStatus = study.StorageStatus,
             CreatedAt = study.CreatedAt,
+            ViewerSessionToken = viewerContext?.ViewerSessionToken,
+            ViewerSessionExpiresAt = viewerContext?.ExpiresAt,
             Series = series.Select(s => new
             {
                 Id = s.Id,
@@ -510,14 +528,37 @@ public class ImagingStudiesController : ControllerBase
     [TypeFilter(typeof(RequireMedicalImagingEntitlementFilter))]
     public async Task<IActionResult> GetInstanceFile(Guid instanceId, CancellationToken cancellationToken)
     {
+        var performanceTiming = DicomFilePerformanceMiddleware.GetTiming(HttpContext);
+        performanceTiming?.ControllerStarted();
+
         if (_tenantContext.TenantId == Guid.Empty)
         {
             return Unauthorized("Tenant not resolved.");
         }
 
-        var instance = await _db.ImagingInstances
-            .AsNoTracking()
-            .FirstOrDefaultAsync(i => i.TenantId == _tenantContext.TenantId && i.Id == instanceId, cancellationToken);
+        var instanceQueryStopwatch = Stopwatch.StartNew();
+        ClientViewerAuthorizationContext? viewerContext = null;
+        if (ClientViewerAuthorizationContextHttpContext.TryGetValidatedContext(
+                HttpContext,
+                out var validatedViewerContext))
+        {
+            viewerContext = validatedViewerContext;
+        }
+        ImagingInstance? instance;
+        try
+        {
+            instance = await _db.ImagingInstances
+                .AsNoTracking()
+                .FirstOrDefaultAsync(i =>
+                    i.TenantId == _tenantContext.TenantId &&
+                    i.Id == instanceId &&
+                    (viewerContext == null || i.ImagingStudyId == viewerContext.ImagingStudyId),
+                    cancellationToken);
+        }
+        finally
+        {
+            performanceTiming?.RecordInstanceQuery(instanceQueryStopwatch.Elapsed);
+        }
 
         if (instance == null)
         {
@@ -544,11 +585,23 @@ public class ImagingStudiesController : ControllerBase
 
         try
         {
-            var response = await _s3Client.GetObjectAsync(request, cancellationToken);
+            var s3GetObjectStopwatch = Stopwatch.StartNew();
+            GetObjectResponse response;
+            try
+            {
+                response = await _s3Client.GetObjectAsync(request, cancellationToken);
+            }
+            finally
+            {
+                performanceTiming?.RecordS3GetObject(s3GetObjectStopwatch.Elapsed);
+            }
+
             var contentType = response.Headers.ContentType ?? "application/octet-stream";
             var fileName = Path.GetFileName(key) ?? $"study-{instanceId}.dcm";
 
-            return File(response.ResponseStream, contentType, fileName);
+            var fileResult = File(response.ResponseStream, contentType, fileName);
+            performanceTiming?.ControllerReturned();
+            return fileResult;
         }
         catch (AmazonS3Exception ex)
         {

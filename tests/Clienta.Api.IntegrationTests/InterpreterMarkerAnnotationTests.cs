@@ -1,4 +1,6 @@
 using Amazon.S3;
+using Amazon.S3.Model;
+using Amazon.Runtime;
 using Clienta.Api.Controllers;
 using Clienta.Api.Data;
 using Clienta.Api.DTOs;
@@ -8,10 +10,14 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System.Security.Claims;
 using System.Text.Json;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Clienta.Api.IntegrationTests;
 
@@ -133,6 +139,329 @@ public class InterpreterMarkerAnnotationTests
         Assert.IsInstanceOfType<ForbidResult>(result);
         Assert.AreEqual(0, await context.ImagingAnnotations.CountAsync());
     }
+
+    [TestMethod]
+    public async Task GetInstanceFile_ReturnsS3StreamAndLogsOnePerformanceEntry()
+    {
+        await using var fixture = await MarkerFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var storedInstance = await context.ImagingInstances.SingleAsync(instance => instance.Id == fixture.Instance.Id);
+        storedInstance.StorageStatus = ImagingStudyStorageStatuses.LocalAndS3;
+        storedInstance.S3Bucket = "test-bucket";
+        storedInstance.S3Key = "dicom/instance.dcm";
+        await context.SaveChangesAsync();
+
+        using var s3 = new TrackingS3Client();
+        var logger = new CapturingLogger<InterpreterPortalController>();
+        var controller = fixture.CreateController(
+            context,
+            fixture.Interpreter.Id,
+            s3Client: s3,
+            logger: logger);
+
+        var result = await controller.GetInstanceFile(
+            fixture.Request.Id,
+            fixture.Instance.Id,
+            CancellationToken.None);
+
+        Assert.IsInstanceOfType<FileStreamResult>(result);
+        var file = (FileStreamResult)result;
+        Assert.AreSame(s3.ResponseStream, file.FileStream);
+        Assert.AreEqual("application/dicom", file.ContentType);
+        Assert.AreEqual("instance.dcm", file.FileDownloadName);
+        Assert.AreEqual(1, s3.GetObjectCalls);
+
+        var performanceEntries = logger.Messages
+            .Where(message => message.Contains("[DICOM-PERF]", StringComparison.Ordinal))
+            .ToArray();
+        Assert.AreEqual(1, performanceEntries.Length);
+        StringAssert.Contains(performanceEntries[0], $"RequestId={fixture.Request.Id}");
+        StringAssert.Contains(performanceEntries[0], $"InstanceId={fixture.Instance.Id}");
+        StringAssert.Contains(performanceEntries[0], "ViewerContextHit=False");
+        StringAssert.Contains(performanceEntries[0], "RequestLookupMs=");
+        StringAssert.Contains(performanceEntries[0], "InstanceLookupMs=");
+        StringAssert.Contains(performanceEntries[0], "S3GetObjectMs=");
+        StringAssert.Contains(performanceEntries[0], "ControllerBeforeStreamMs=");
+
+        file.FileStream.Dispose();
+    }
+
+    [TestMethod]
+    public async Task GetInstanceFile_RejectsContextInstanceOutsideAuthorizedStudyBeforeS3()
+    {
+        await using var fixture = await MarkerFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var otherStudy = new ImagingStudy
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            ClientId = fixture.Client.Id,
+            AccessionNumber = "A2",
+            StudyInstanceUID = "study-2",
+            Modality = "XR",
+            LocalStoragePath = "",
+            StorageStatus = ImagingStudyStorageStatuses.Local,
+        };
+        var otherSeries = new ImagingSeries
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            ImagingStudyId = otherStudy.Id,
+            SeriesInstanceUID = "series-2",
+            Modality = "XR",
+        };
+        var otherInstance = new ImagingInstance
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            ImagingStudyId = otherStudy.Id,
+            ImagingSeriesId = otherSeries.Id,
+            SOPInstanceUID = "instance-2",
+            SOPClassUID = "class",
+            LocalFilePath = "",
+            StorageStatus = ImagingStudyStorageStatuses.LocalAndS3,
+            S3Bucket = "other-bucket",
+            S3Key = "other/study.dcm",
+        };
+        context.ImagingStudies.Add(otherStudy);
+        context.ImagingSeries.Add(otherSeries);
+        context.ImagingInstances.Add(otherInstance);
+        await context.SaveChangesAsync();
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var viewerContextService = new InterpreterViewerContextService(cache, TimeProvider.System);
+        var created = viewerContextService.Create(
+            fixture.Tenant.Id,
+            fixture.Interpreter.Id,
+            fixture.Request.Id,
+            fixture.Study.Id,
+            [new InterpreterViewerInstanceMetadata(
+                fixture.Instance.Id,
+                ImagingStudyStorageStatuses.LocalAndS3,
+                "authorized-bucket",
+                "authorized/instance.dcm")]);
+        using var s3 = new TrackingS3Client();
+        var controller = fixture.CreateController(context, fixture.Interpreter.Id, s3Client: s3);
+        controller.ControllerContext.HttpContext.Request.Method = HttpMethods.Get;
+        controller.ControllerContext.HttpContext.Request.Path =
+            $"/api/interpreter/interpretation-requests/{fixture.Request.Id}/instances/{otherInstance.Id}/file";
+        InterpreterViewerContextHttpContext.SetLookup(
+            controller.ControllerContext.HttpContext,
+            viewerContextService.TryResolve(
+                created.ViewerSessionToken,
+                fixture.Tenant.Id,
+                fixture.Interpreter.Id,
+                fixture.Request.Id,
+                otherInstance.Id));
+
+        var result = await controller.GetInstanceFile(
+            fixture.Request.Id,
+            otherInstance.Id,
+            CancellationToken.None);
+
+        Assert.IsInstanceOfType<NotFoundResult>(result);
+        Assert.AreEqual(0, s3.GetObjectCalls);
+    }
+
+    [TestMethod]
+    public async Task GetCase_CreatesBoundViewerContextWithoutReturningS3Metadata()
+    {
+        await using var fixture = await MarkerFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var storedInstance = await context.ImagingInstances.SingleAsync(instance => instance.Id == fixture.Instance.Id);
+        storedInstance.StorageStatus = ImagingStudyStorageStatuses.LocalAndS3;
+        storedInstance.S3Bucket = "private-bucket";
+        storedInstance.S3Key = "private/object-key";
+        await context.SaveChangesAsync();
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var viewerContextService = new InterpreterViewerContextService(cache, TimeProvider.System);
+        var controller = fixture.CreateController(
+            context,
+            fixture.Interpreter.Id,
+            viewerContextService: viewerContextService);
+
+        var result = await controller.GetCase(fixture.Request.Id, CancellationToken.None);
+
+        Assert.IsInstanceOfType<OkObjectResult>(result);
+        var caseDto = (InterpreterCaseDto)((OkObjectResult)result).Value!;
+        Assert.IsFalse(string.IsNullOrWhiteSpace(caseDto.ViewerSessionToken));
+        Assert.IsNotNull(caseDto.ViewerSessionExpiresAt);
+        Assert.IsFalse(JsonSerializer.Serialize(caseDto).Contains("private-bucket", StringComparison.Ordinal));
+        Assert.IsFalse(JsonSerializer.Serialize(caseDto).Contains("private/object-key", StringComparison.Ordinal));
+
+        var resolved = viewerContextService.TryResolve(
+            caseDto.ViewerSessionToken!,
+            fixture.Tenant.Id,
+            fixture.Interpreter.Id,
+            fixture.Request.Id,
+            fixture.Instance.Id);
+        Assert.IsTrue(resolved.IsHit);
+        Assert.AreEqual("private-bucket", resolved.Instance!.S3Bucket);
+        Assert.AreEqual("private/object-key", resolved.Instance.S3Key);
+
+        var unauthorizedController = fixture.CreateController(
+            context,
+            Guid.NewGuid(),
+            viewerContextService: viewerContextService);
+        var unauthorizedResult = await unauthorizedController.GetCase(
+            fixture.Request.Id,
+            CancellationToken.None);
+        Assert.IsInstanceOfType<NotFoundResult>(unauthorizedResult);
+    }
+
+    [TestMethod]
+    public async Task GetInstanceFile_ValidViewerContextUsesCachedMetadataWithoutDatabaseLookups()
+    {
+        await using var fixture = await MarkerFixture.CreateAsync();
+        var commandCounter = new CountingDbCommandInterceptor();
+        await using var context = fixture.CreateContext(commandCounter);
+        var storedInstance = await context.ImagingInstances.SingleAsync(instance => instance.Id == fixture.Instance.Id);
+        storedInstance.StorageStatus = ImagingStudyStorageStatuses.LocalAndS3;
+        storedInstance.S3Bucket = "cached-bucket";
+        storedInstance.S3Key = "cached/instance.dcm";
+        await context.SaveChangesAsync();
+        commandCounter.Reset();
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var viewerContextService = new InterpreterViewerContextService(cache, TimeProvider.System);
+        var created = viewerContextService.Create(
+            fixture.Tenant.Id,
+            fixture.Interpreter.Id,
+            fixture.Request.Id,
+            fixture.Study.Id,
+            [new InterpreterViewerInstanceMetadata(
+                fixture.Instance.Id,
+                ImagingStudyStorageStatuses.LocalAndS3,
+                "cached-bucket",
+                "cached/instance.dcm")]);
+        using var s3 = new TrackingS3Client();
+        var logger = new CapturingLogger<InterpreterPortalController>();
+        var controller = fixture.CreateController(
+            context,
+            fixture.Interpreter.Id,
+            s3Client: s3,
+            logger: logger);
+        controller.ControllerContext.HttpContext.Request.Method = HttpMethods.Get;
+        controller.ControllerContext.HttpContext.Request.Path =
+            $"/api/interpreter/interpretation-requests/{fixture.Request.Id}/instances/{fixture.Instance.Id}/file";
+        InterpreterViewerContextHttpContext.SetLookup(
+            controller.ControllerContext.HttpContext,
+            viewerContextService.TryResolve(
+                created.ViewerSessionToken,
+                fixture.Tenant.Id,
+                fixture.Interpreter.Id,
+                fixture.Request.Id,
+                fixture.Instance.Id));
+
+        var result = await controller.GetInstanceFile(
+            fixture.Request.Id,
+            fixture.Instance.Id,
+            CancellationToken.None);
+
+        Assert.IsInstanceOfType<FileStreamResult>(result);
+        var file = (FileStreamResult)result;
+        Assert.AreSame(s3.ResponseStream, file.FileStream);
+        Assert.AreEqual("cached-bucket", s3.LastBucketName);
+        Assert.AreEqual("cached/instance.dcm", s3.LastKey);
+        Assert.AreEqual(0, commandCounter.CommandCount);
+
+        var performanceEntry = logger.Messages.Single(message =>
+            message.Contains("[DICOM-PERF]", StringComparison.Ordinal));
+        StringAssert.Contains(performanceEntry, "ViewerContextHit=True");
+        StringAssert.Contains(performanceEntry, "RequestLookupMs=0");
+        StringAssert.Contains(performanceEntry, "InstanceLookupMs=0");
+
+        file.FileStream.Dispose();
+    }
+
+    private sealed class TrackingS3Client : AmazonS3Client
+    {
+        public TrackingS3Client() : base(new AnonymousAWSCredentials(), new AmazonS3Config
+        {
+            ServiceURL = "http://localhost",
+            ForcePathStyle = true,
+        }) { }
+
+        public MemoryStream ResponseStream { get; } = new(new byte[] { 1, 2, 3 }, writable: false);
+        public int GetObjectCalls { get; private set; }
+        public string? LastBucketName { get; private set; }
+        public string? LastKey { get; private set; }
+
+        public override Task<GetObjectResponse> GetObjectAsync(
+            GetObjectRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            GetObjectCalls++;
+            LastBucketName = request.BucketName;
+            LastKey = request.Key;
+            return Task.FromResult(new GetObjectResponse { ResponseStream = ResponseStream });
+        }
+    }
+
+    private sealed class CountingDbCommandInterceptor : DbCommandInterceptor
+    {
+        public int CommandCount { get; private set; }
+
+        public void Reset() => CommandCount = 0;
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result)
+        {
+            CommandCount++;
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            CommandCount++;
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<object> ScalarExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<object> result)
+        {
+            CommandCount++;
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<object> result,
+            CancellationToken cancellationToken = default)
+        {
+            CommandCount++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Messages.Add(formatter(state, exception));
+        }
+    }
 }
 
 internal sealed class MarkerFixture : IAsyncDisposable
@@ -203,24 +532,39 @@ internal sealed class MarkerFixture : IAsyncDisposable
         return fixture;
     }
 
-    public AppDbContext CreateContext() => new(
-        new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={_dbPath}").Options,
-        TenantContext);
+    public AppDbContext CreateContext(DbCommandInterceptor? interceptor = null)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlite($"Data Source={_dbPath}");
+        if (interceptor != null)
+            optionsBuilder.AddInterceptors(interceptor);
 
-    public InterpreterPortalController CreateController(AppDbContext context, Guid actingUserId, string role = "Interpreter")
+        return new AppDbContext(optionsBuilder.Options, TenantContext);
+    }
+
+    public InterpreterPortalController CreateController(
+        AppDbContext context,
+        Guid actingUserId,
+        string role = "Interpreter",
+        IAmazonS3? s3Client = null,
+        ILogger<InterpreterPortalController>? logger = null,
+        IInterpreterViewerContextService? viewerContextService = null)
     {
         TenantContext.SetUserId(actingUserId);
         var controller = new InterpreterPortalController(
-            context, TenantContext, (IAmazonS3)null!, NullLogger<InterpreterPortalController>.Instance,
+            context, TenantContext, s3Client ?? (IAmazonS3)null!, logger ?? NullLogger<InterpreterPortalController>.Instance,
             new ConfigurationBuilder().Build(),
             new InterpretationPdfService((IAmazonS3)null!, new ConfigurationBuilder().Build(), NullLogger<InterpretationPdfService>.Instance),
-            new InterpreterWorkSummaryService(context, TenantContext));
+            new InterpreterWorkSummaryService(context, TenantContext),
+            viewerContextService);
         controller.ControllerContext = new ControllerContext
         {
             HttpContext = new DefaultHttpContext
             {
                 User = new ClaimsPrincipal(new ClaimsIdentity(new[]
                 {
+                    new Claim("tenant_id", TenantContext.TenantId.ToString()),
+                    new Claim(ClaimTypes.NameIdentifier, actingUserId.ToString()),
                     new Claim(ClaimTypes.Role, role),
                 }, "test")),
             },

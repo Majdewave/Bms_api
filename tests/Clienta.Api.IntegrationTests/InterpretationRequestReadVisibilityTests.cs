@@ -32,6 +32,7 @@ public sealed class InterpretationRequestReadVisibilityTests
         Assert.AreEqual(InterpretationRequestStatuses.Completed, request.Status);
         Assert.AreEqual(fixture.SharedInterpreter.FullName, request.AssignedInterpreterName);
         Assert.AreEqual("Clinic A findings", request.Report!.Content);
+        Assert.AreEqual(InterpretationContentFormat.PlainText, request.Report.ContentFormat);
         Assert.IsTrue(request.HasFinalPdf);
 
         var listResult = await controller.List(CancellationToken.None);
@@ -99,6 +100,29 @@ public sealed class InterpretationRequestReadVisibilityTests
             false,
             CancellationToken.None);
         Assert.IsInstanceOfType<NotFoundResult>(otherTenantResult);
+    }
+
+    [TestMethod]
+    public async Task HtmlReportPdfIsAvailableWhenAStoredDocumentExists()
+    {
+        await using var fixture = await ReadVisibilityFixture.CreateAsync();
+        await using var context = fixture.CreateContext();
+        var report = await context.InterpretationReports.SingleAsync(
+            item => item.InterpretationRequestId == fixture.RequestA.Id);
+        report.ContentFormat = InterpretationContentFormat.Html;
+        await context.SaveChangesAsync();
+
+        fixture.TenantContext.SetTenant(fixture.ClinicA.Id);
+        var controller = fixture.CreateController(context, fixture.StaffA.Id, "Staff");
+        var result = await controller.GetReportPdf(
+            fixture.RequestA.Id,
+            false,
+            CancellationToken.None);
+
+        Assert.IsInstanceOfType<FileContentResult>(result);
+        CollectionAssert.AreEqual(
+            new byte[] { 1, 2, 3 },
+            ((FileContentResult)result).FileContents);
     }
 
     private sealed class ReadVisibilityFixture : IAsyncDisposable

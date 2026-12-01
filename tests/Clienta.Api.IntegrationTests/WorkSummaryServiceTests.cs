@@ -3,6 +3,7 @@ using Clienta.Api.Controllers;
 using Clienta.Api.Data;
 using Clienta.Api.DTOs;
 using Clienta.Api.Entities;
+using Clienta.Api.Models;
 using Clienta.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -42,6 +43,19 @@ public sealed class WorkSummaryServiceTests
             WorkSessionDuration.GetElapsedMinutes(
                 new DateTime(2026, 11, 20, 8, 0, 0, DateTimeKind.Utc),
                 new DateTime(2026, 11, 21, 10, 30, 0, DateTimeKind.Utc)));
+    }
+
+    private sealed class FailingInterpretationPdfService : IInterpretationPdfService
+    {
+        public Task<InterpretationPdfResult> GenerateAsync(
+            InterpretationRequest request,
+            InterpretationReport report,
+            Tenant tenant,
+            Client client,
+            User interpreter,
+            string language,
+            CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Simulated PDF generation failure.");
     }
 
     [TestMethod]
@@ -926,6 +940,7 @@ public sealed class WorkSummaryServiceTests
             InterpretationRequestId = fixture.Request.Id,
             Content = "Imaging findings",
         };
+        Assert.AreEqual(InterpretationContentFormat.PlainText, report.ContentFormat);
         context.InterpretationReports.Add(report);
         context.InterpreterRates.Add(new InterpreterRate
         {
@@ -945,6 +960,9 @@ public sealed class WorkSummaryServiceTests
         var completed = await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None);
 
         Assert.IsInstanceOfType<OkObjectResult>(completed);
+        var pdfDocument = await context.InterpretationReportDocuments.SingleAsync();
+        Assert.AreEqual("application/pdf", pdfDocument.ContentType);
+        Assert.IsTrue(pdfDocument.Content.Length > 0);
         var snapshot = await context.InterpreterWorkItems.SingleAsync();
         var request = await context.InterpretationRequests.SingleAsync();
         Assert.AreEqual(request.Id, snapshot.InterpretationRequestId);
@@ -966,6 +984,169 @@ public sealed class WorkSummaryServiceTests
             await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None),
             typeof(OkObjectResult));
         Assert.AreEqual(1, await context.InterpreterWorkItems.CountAsync());
+        Assert.AreEqual(1, await context.InterpretationReportDocuments.CountAsync());
+    }
+
+    [TestMethod]
+    public async Task HtmlInterpretationCompletionGeneratesPdfAndSnapshotsOnce()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("DX");
+        await using var context = fixture.CreateContext();
+        var longReport = string.Concat(Enumerable.Range(0, 100)
+            .Select(index => $"<p dir=\"rtl\">פסקה {index}: English finding with <strong>emphasis</strong>.</p>"));
+        var report = new InterpretationReport
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            InterpretationRequestId = fixture.Request.Id,
+            Content = $"""
+                <h2 dir="rtl">ממצאים / Findings</h2>
+                <p dir="rtl" style="text-align: right;">דוח משולב בעברית ובאנגלית.</p>
+                <ul><li>Finding one</li><li>Finding two<ul><li>Nested detail</li></ul></li></ul>
+                <table dir="rtl">
+                  <tbody>
+                    <tr><th rowspan="2">מדד</th><th colspan="2">ערך</th></tr>
+                    <tr><td dir="ltr">HR 72</td><td>O2 98%</td></tr>
+                  </tbody>
+                </table>
+                {longReport}
+                <img src="https://invalid.example/image.png"><script>alert(1)</script>
+                """,
+            ContentFormat = InterpretationContentFormat.Html,
+        };
+        context.InterpretationReports.Add(report);
+        await context.SaveChangesAsync();
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        fixture.TenantContext.SetUserId(fixture.Interpreter.Id);
+        var controller = fixture.CreateInterpreterController(context);
+        var completed = await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None);
+
+        Assert.IsInstanceOfType<OkObjectResult>(completed);
+        Assert.AreEqual(InterpretationRequestStatuses.Completed, (await context.InterpretationRequests.SingleAsync()).Status);
+        Assert.AreEqual(InterpretationContentFormat.Html, report.ContentFormat);
+        StringAssert.Contains(report.Content, "<table dir=\"rtl\">");
+        Assert.IsFalse(report.Content.Contains("<script", StringComparison.OrdinalIgnoreCase));
+        Assert.IsFalse(report.Content.Contains("<img", StringComparison.OrdinalIgnoreCase));
+        var pdfDocument = await context.InterpretationReportDocuments.SingleAsync();
+        Assert.AreEqual("application/pdf", pdfDocument.ContentType);
+        Assert.IsTrue(pdfDocument.Content.Length > 2_000);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(pdfDocument.Sha256));
+        Assert.AreEqual(1, await context.InterpreterWorkItems.CountAsync());
+
+        var pdfResponse = (FileContentResult)await controller.GetReportPdf(
+            fixture.Request.Id,
+            false,
+            CancellationToken.None);
+        CollectionAssert.AreEqual(pdfDocument.Content, pdfResponse.FileContents);
+
+        var samplePath = Environment.GetEnvironmentVariable("CLIENTA_INTERPRETATION_HTML_PDF_SAMPLE_PATH");
+        if (!string.IsNullOrWhiteSpace(samplePath))
+            await File.WriteAllBytesAsync(samplePath, pdfDocument.Content);
+
+        Assert.IsInstanceOfType(
+            await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None),
+            typeof(OkObjectResult));
+        Assert.AreEqual(1, await context.InterpretationReportDocuments.CountAsync());
+        Assert.AreEqual(1, await context.InterpreterWorkItems.CountAsync());
+    }
+
+    [TestMethod]
+    public async Task PdfGenerationFailureDoesNotCompleteInterpretationOrCreateDocument()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("DX");
+        await using var context = fixture.CreateContext();
+        context.InterpretationReports.Add(new InterpretationReport
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            InterpretationRequestId = fixture.Request.Id,
+            Content = "<p>Findings</p>",
+            ContentFormat = InterpretationContentFormat.Html,
+        });
+        await context.SaveChangesAsync();
+        fixture.TenantContext.SetUserId(fixture.Interpreter.Id);
+        var request = await context.InterpretationRequests.SingleAsync(item => item.Id == fixture.Request.Id);
+        var controller = fixture.CreateInterpreterController(
+            context,
+            new FailingInterpretationPdfService());
+
+        var result = await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None);
+
+        Assert.IsInstanceOfType<ObjectResult>(result);
+        Assert.AreEqual(StatusCodes.Status500InternalServerError, ((ObjectResult)result).StatusCode);
+        await context.Entry(request).ReloadAsync();
+        Assert.AreEqual(InterpretationRequestStatuses.InProgress, request.Status);
+        Assert.IsNull(request.CompletedAt);
+        Assert.AreEqual(0, await context.InterpretationReportDocuments.CountAsync());
+        Assert.AreEqual(0, await context.InterpreterWorkItems.CountAsync());
+    }
+
+    [TestMethod]
+    public async Task CompletedHtmlInterpretationWithoutPdfIsRepairedWithoutDuplicatingWork()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("DX");
+        await using var context = fixture.CreateContext();
+        context.InterpretationReports.Add(new InterpretationReport
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            InterpretationRequestId = fixture.Request.Id,
+            Content = "<p>Existing completed findings</p>",
+            ContentFormat = InterpretationContentFormat.Html,
+        });
+
+        var request = await context.InterpretationRequests
+            .Include(item => item.ImagingOrder)
+            .Include(item => item.ImagingStudy)
+            .SingleAsync(item => item.Id == fixture.Request.Id);
+        request.Status = InterpretationRequestStatuses.Completed;
+        request.CompletedAt = DateTime.UtcNow;
+        await context.SaveChangesAsync();
+        await new InterpreterWorkSummaryService(context, fixture.TenantContext)
+            .AddCompletedWorkItemAsync(request, request.CompletedAt.Value, CancellationToken.None);
+        await context.SaveChangesAsync();
+
+        QuestPDF.Settings.License = LicenseType.Community;
+        fixture.TenantContext.SetUserId(fixture.Interpreter.Id);
+        var controller = fixture.CreateInterpreterController(context);
+        Assert.IsInstanceOfType(
+            await controller.SaveReport(
+                fixture.Request.Id,
+                new SaveInterpreterReportRequest(
+                    "<p>updated findings</p>",
+                    InterpretationContentFormat.Html),
+                CancellationToken.None),
+            typeof(ConflictObjectResult));
+        var result = await controller.CompleteInterpretation(fixture.Request.Id, CancellationToken.None);
+
+        Assert.IsInstanceOfType<OkObjectResult>(result);
+        Assert.AreEqual(1, await context.InterpretationReportDocuments.CountAsync());
+        Assert.AreEqual(1, await context.InterpreterWorkItems.CountAsync());
+    }
+
+    [TestMethod]
+    public async Task HtmlInterpretationWithoutTextCannotBeCompleted()
+    {
+        await using var fixture = await WorkSummaryFixture.CreateAsync("DX");
+        await using var context = fixture.CreateContext();
+        context.InterpretationReports.Add(new InterpretationReport
+        {
+            Id = Guid.NewGuid(),
+            TenantId = fixture.Tenant.Id,
+            InterpretationRequestId = fixture.Request.Id,
+            Content = "<p></p><table><tbody><tr><td><br></td></tr></tbody></table>",
+            ContentFormat = InterpretationContentFormat.Html,
+        });
+        await context.SaveChangesAsync();
+
+        fixture.TenantContext.SetUserId(fixture.Interpreter.Id);
+        var result = await fixture.CreateInterpreterController(context)
+            .CompleteInterpretation(fixture.Request.Id, CancellationToken.None);
+
+        Assert.IsInstanceOfType<BadRequestObjectResult>(result);
+        Assert.AreEqual(InterpretationRequestStatuses.InProgress, (await context.InterpretationRequests.SingleAsync()).Status);
+        Assert.AreEqual(0, await context.InterpreterWorkItems.CountAsync());
     }
 
     [TestMethod]
@@ -1357,7 +1538,9 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
         new DbContextOptionsBuilder<AppDbContext>().UseSqlite(_connection).Options,
         TenantContext);
 
-    public InterpreterPortalController CreateInterpreterController(AppDbContext context)
+    public InterpreterPortalController CreateInterpreterController(
+        AppDbContext context,
+        IInterpretationPdfService? pdfService = null)
     {
         var configuration = new ConfigurationBuilder().Build();
         var controller = new InterpreterPortalController(
@@ -1366,7 +1549,10 @@ internal sealed class WorkSummaryFixture : IAsyncDisposable
             (IAmazonS3)null!,
             NullLogger<InterpreterPortalController>.Instance,
             configuration,
-            new InterpretationPdfService((IAmazonS3)null!, configuration, NullLogger<InterpretationPdfService>.Instance),
+            pdfService ?? new InterpretationPdfService(
+                (IAmazonS3)null!,
+                configuration,
+                NullLogger<InterpretationPdfService>.Instance),
             new InterpreterWorkSummaryService(context, TenantContext));
         controller.ControllerContext = new ControllerContext
         {

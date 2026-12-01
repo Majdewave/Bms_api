@@ -69,6 +69,13 @@ public class SubscriptionMiddleware
             return;
         }
 
+        if (InterpreterViewerContextHttpContext.TryGetValidatedContext(context, out _) ||
+            ClientViewerAuthorizationContextHttpContext.TryGetValidatedContext(context, out _))
+        {
+            await _next(context);
+            return;
+        }
+
         var cache = context.RequestServices.GetRequiredService<IMemoryCache>();
         var cacheKey = $"tenant_{tenantContext.TenantId}";
         var tenant = await cache.GetOrCreateAsync(cacheKey, async entry =>

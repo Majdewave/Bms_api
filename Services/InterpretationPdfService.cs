@@ -1,6 +1,7 @@
 using Amazon.S3;
 using Amazon.S3.Model;
 using Clienta.Api.Entities;
+using Clienta.Api.Models;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -8,11 +9,25 @@ using System.Security.Cryptography;
 
 namespace Clienta.Api.Services;
 
-public sealed class InterpretationPdfService
+public interface IInterpretationPdfService
+{
+    Task<InterpretationPdfResult> GenerateAsync(
+        InterpretationRequest request,
+        InterpretationReport report,
+        Tenant tenant,
+        Client client,
+        User interpreter,
+        string language,
+        CancellationToken cancellationToken);
+}
+
+public sealed class InterpretationPdfService : IInterpretationPdfService
 {
     private readonly IAmazonS3 _s3;
     private readonly IConfiguration _configuration;
     private readonly ILogger<InterpretationPdfService> _logger;
+    private readonly InterpretationHtmlDocumentParser _htmlParser = new();
+    private readonly InterpretationHtmlPdfRenderer _htmlRenderer = new();
 
     public InterpretationPdfService(
         IAmazonS3 s3,
@@ -35,6 +50,11 @@ public sealed class InterpretationPdfService
     {
         var labels = InterpretationPdfLabels.ForLanguage(language);
         var isRtl = labels.IsRtl;
+        var htmlDocument = report.ContentFormat == InterpretationContentFormat.Html
+            ? _htmlParser.Parse(
+                InterpretationHtmlSanitizer.Sanitize(report.Content ?? string.Empty),
+                isRtl)
+            : null;
 
         var logoBytes = await TryLoadUrlBytesAsync(
             tenant.LogoUrl,
@@ -381,17 +401,30 @@ public sealed class InterpretationPdfService
                                     interpretation.Item()
                                         .PaddingTop(12);
 
-                                    var interpretationText =
+                                    if (htmlDocument != null)
+                                    {
                                         interpretation.Item()
                                             .MinHeight(130)
-                                            .AlignRight()
-                                            .Text(report.Content ?? string.Empty)
-                                            .FontFamily(labels.FontFamily)
-                                            .FontSize(12)
-                                            .LineHeight(1.45f);
+                                            .Element(content =>
+                                                _htmlRenderer.Render(
+                                                    content,
+                                                    htmlDocument,
+                                                    labels.FontFamily));
+                                    }
+                                    else
+                                    {
+                                        var interpretationText =
+                                            interpretation.Item()
+                                                .MinHeight(130)
+                                                .AlignRight()
+                                                .Text(report.Content ?? string.Empty)
+                                                .FontFamily(labels.FontFamily)
+                                                .FontSize(12)
+                                                .LineHeight(1.45f);
 
-                                    if (isRtl)
-                                        interpretationText.DirectionFromRightToLeft();
+                                        if (isRtl)
+                                            interpretationText.DirectionFromRightToLeft();
+                                    }
                                 });
 
                             details.Item().PaddingVertical(10);

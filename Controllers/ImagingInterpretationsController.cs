@@ -2,6 +2,7 @@ using Clienta.Api.Data;
 using Clienta.Api.DTOs;
 using Clienta.Api.Entities;
 using Clienta.Api.Filters;
+using Clienta.Api.Models;
 using Clienta.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -189,7 +190,8 @@ public class ImagingInterpretationsController : ControllerBase
                         report.Id,
                         report.Content,
                         report.CreatedAt,
-                        report.UpdatedAt))
+                        report.UpdatedAt,
+                        report.ContentFormat))
                     .FirstOrDefault(),
                 request.Status,
                 request.RequestedAt,
@@ -274,7 +276,8 @@ public class ImagingInterpretationsController : ControllerBase
                         report.Id,
                         report.Content,
                         report.CreatedAt,
-                        report.UpdatedAt))
+                        report.UpdatedAt,
+                        report.ContentFormat))
                     .FirstOrDefault(),
                 item.Status,
                 item.RequestedAt,

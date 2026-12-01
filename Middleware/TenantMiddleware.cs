@@ -44,17 +44,21 @@ namespace Clienta.Api.Middleware
                         return;
                     }
 
-                    var hasActiveMembership = await db.BusinessUsers
-                        .IgnoreQueryFilters()
-                        .AnyAsync(membership =>
-                            membership.UserId == userId &&
-                            membership.TenantId == tenantId &&
-                            membership.IsActive,
-                            context.RequestAborted);
-                    if (!hasActiveMembership)
+                    if (!InterpreterViewerContextHttpContext.TryGetValidatedContext(context, out _) &&
+                        !ClientViewerAuthorizationContextHttpContext.TryGetValidatedContext(context, out _))
                     {
-                        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                        return;
+                        var hasActiveMembership = await db.BusinessUsers
+                            .IgnoreQueryFilters()
+                            .AnyAsync(membership =>
+                                membership.UserId == userId &&
+                                membership.TenantId == tenantId &&
+                                membership.IsActive,
+                                context.RequestAborted);
+                        if (!hasActiveMembership)
+                        {
+                            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                            return;
+                        }
                     }
 
                     tenantContext.SetUserId(userId);

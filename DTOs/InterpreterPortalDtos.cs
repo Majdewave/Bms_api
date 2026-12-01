@@ -1,5 +1,7 @@
 ﻿namespace Clienta.Api.DTOs;
 
+using Clienta.Api.Models;
+
 public record InterpreterRequestListItemDto(
     Guid Id,
     Guid ImagingOrderId,
@@ -42,7 +44,11 @@ public record InterpreterCaseDto(
 
     InterpreterReportDto? Report,
 
-    bool HasFinalPdf
+    bool HasFinalPdf,
+
+    string? ViewerSessionToken = null,
+
+    DateTimeOffset? ViewerSessionExpiresAt = null
 );
 
 public record InterpreterReferralMetadataDto(
@@ -73,17 +79,20 @@ public record InterpreterReportDto(
     Guid Id,
     string Content,
     DateTime CreatedAt,
-    DateTime? UpdatedAt
+    DateTime? UpdatedAt,
+    InterpretationContentFormat ContentFormat = InterpretationContentFormat.PlainText
 );
 
 public record SaveInterpreterReportRequest(
-    string Content
+    string Content,
+    InterpretationContentFormat ContentFormat = InterpretationContentFormat.PlainText
 );
 
 public record SaveInterpretationReportTemplateRequest(
     string Name,
     string? Modality,
-    string Content
+    string Content,
+    InterpretationContentFormat ContentFormat = InterpretationContentFormat.PlainText
 );
 
 public record InterpretationReportTemplateDto(
@@ -92,5 +101,6 @@ public record InterpretationReportTemplateDto(
     string? Modality,
     string Content,
     DateTime CreatedAt,
-    DateTime? UpdatedAt
+    DateTime? UpdatedAt,
+    InterpretationContentFormat ContentFormat = InterpretationContentFormat.PlainText
 );

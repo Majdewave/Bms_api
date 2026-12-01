@@ -18,6 +18,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using QuestPDF.Drawing;
 using QuestPDF.Infrastructure;
+using System.Security.Claims;
 using System.Text;
 using Amazon.S3;
 using Npgsql;
@@ -201,6 +202,8 @@ builder.Services.AddScoped<Clienta.Api.Repositories.ClientsRepository>();
 builder.Services.AddScoped<Clienta.Api.Repositories.BusinessUsersRepository>();
 
 builder.Services.AddMemoryCache();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<IInterpreterViewerContextService, InterpreterViewerContextService>();
 builder.Services.AddScoped<ResetRateLimiter>();
 
 // JWT
@@ -259,6 +262,59 @@ builder.Services.AddAuthentication(options =>
             }
 
             using var scope = context.HttpContext.RequestServices.CreateScope();
+            if (InterpreterViewerContextHttpContext.TryGetFileRouteIds(
+                    context.HttpContext,
+                    out var requestId,
+                    out var instanceId))
+            {
+                var viewerSessionToken = context.HttpContext.Request.Headers[
+                    InterpreterViewerContextHttpContext.SessionHeaderName].ToString();
+                var userIdClaim = context.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                var role = context.Principal?.FindFirst(ClaimTypes.Role)?.Value;
+                if (!string.IsNullOrWhiteSpace(viewerSessionToken) &&
+                    Guid.TryParse(userIdClaim, out var userId) &&
+                    string.Equals(role, "Interpreter", StringComparison.OrdinalIgnoreCase))
+                {
+                    var viewerContextService =
+                        scope.ServiceProvider.GetRequiredService<IInterpreterViewerContextService>();
+                    var lookup = viewerContextService.TryResolve(
+                        viewerSessionToken,
+                        tenantId,
+                        userId,
+                        requestId,
+                        instanceId);
+                    InterpreterViewerContextHttpContext.SetLookup(context.HttpContext, lookup);
+
+                    if (lookup.IsHit)
+                        return Task.CompletedTask;
+                }
+            }
+
+            if (ClientViewerAuthorizationContextHttpContext.TryGetFileRouteInstanceId(
+                    context.HttpContext,
+                    out _))
+            {
+                var viewerSessionToken = context.HttpContext.Request.Headers[
+                    InterpreterViewerContextHttpContext.SessionHeaderName].ToString();
+                var userIdClaim = context.Principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                if (!string.IsNullOrWhiteSpace(viewerSessionToken) &&
+                    Guid.TryParse(userIdClaim, out var userId))
+                {
+                    var viewerContextService =
+                        scope.ServiceProvider.GetRequiredService<IInterpreterViewerContextService>();
+                    var lookup = viewerContextService.TryResolveClientViewerContext(
+                        viewerSessionToken,
+                        tenantId,
+                        userId);
+                    ClientViewerAuthorizationContextHttpContext.SetLookup(
+                        context.HttpContext,
+                        lookup);
+
+                    if (lookup.IsHit)
+                        return Task.CompletedTask;
+                }
+            }
+
             var validator = scope.ServiceProvider.GetRequiredService<ITenantAccessValidator>();
             var isAllowed = validator.IsTenantAllowedAsync(tenantId, context.HttpContext.RequestAborted).GetAwaiter().GetResult();
             if (!isAllowed)
@@ -446,7 +502,7 @@ builder.Services.AddCors(options =>
 builder.Services.AddAWSService<Amazon.S3.IAmazonS3>();
 builder.Services.AddScoped<IFileStorage, S3FileStorage>();
 builder.Services.AddScoped<IClientFileService, ClientFileService>();
-builder.Services.AddScoped<InterpretationPdfService>();
+builder.Services.AddScoped<IInterpretationPdfService, InterpretationPdfService>();
 builder.Services.AddScoped<IStaffWorkSessionService, StaffWorkSessionService>();
 builder.Services.AddScoped<IInterpreterWorkSummaryService, InterpreterWorkSummaryService>();
 builder.Services.AddScoped<ITechnicianWorkSummaryService, TechnicianWorkSummaryService>();
@@ -455,6 +511,7 @@ builder.Services.AddSingleton<ITeamChatOnlineUsersStore, InMemoryTeamChatOnlineU
 
 var app = builder.Build();
 
+app.UseMiddleware<DicomFilePerformanceMiddleware>();
 
 app.UseForwardedHeaders(new ForwardedHeadersOptions
 {

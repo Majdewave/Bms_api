@@ -27,6 +27,14 @@ public sealed class RequireMedicalImagingEntitlementFilter : IAsyncActionFilter
             return;
         }
 
+        if (ClientViewerAuthorizationContextHttpContext.TryGetValidatedContext(
+                context.HttpContext,
+                out _))
+        {
+            await next();
+            return;
+        }
+
         if (!await _featureService.IsEnabledAsync("medicalImaging"))
         {
             context.Result = new ObjectResult(new { error = "medical_imaging_unavailable" })

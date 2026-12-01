@@ -2,22 +2,36 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 using Clienta.Api.Data;
+using Clienta.Api.Services;
+using Microsoft.AspNetCore.Http;
 
 namespace Clienta.Api.Authorization; 
 
 public class PermissionHandler : AuthorizationHandler<PermissionRequirement>
 {
     private readonly AppDbContext _context;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
 
-    public PermissionHandler(AppDbContext context)
+    public PermissionHandler(
+        AppDbContext context,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _context = context;
+        _httpContextAccessor = httpContextAccessor;
     }
 
     protected override async Task HandleRequirementAsync(
         AuthorizationHandlerContext context,
         PermissionRequirement requirement)
     {
+        if (string.Equals(requirement.Permission, "view_clients", StringComparison.Ordinal) &&
+            _httpContextAccessor?.HttpContext is { } httpContext &&
+            ClientViewerAuthorizationContextHttpContext.TryGetValidatedContext(httpContext, out _))
+        {
+            context.Succeed(requirement);
+            return;
+        }
+
         var userId =
             context.User.FindFirst("sub")?.Value ??
             context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
